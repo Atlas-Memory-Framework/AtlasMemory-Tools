@@ -567,6 +567,35 @@ class AtlasWorkItemOperationProvider:
             return ["already claimed"]
         if state in TERMINAL_STATES:
             return [f"terminal state: {state}"]
+        if state == "blocked":
+            result = item.get("result") if isinstance(item.get("result"), dict) else {}
+            result_status = result.get("status")
+            if isinstance(result_status, str) and result_status in {"blocked", "failed"}:
+                evidence = result.get("evidence") if isinstance(result.get("evidence"), dict) else {}
+                diagnostics: list[str] = []
+                acceptance = evidence.get("goal_acceptance")
+                if isinstance(acceptance, dict):
+                    verdict = acceptance.get("verdict")
+                    if not isinstance(verdict, str) or verdict not in {"pass", "fail", "inconclusive", "missing"}:
+                        verdict = "inconclusive"
+                    reason = acceptance.get("reason")
+                    if isinstance(reason, str) and reason.strip():
+                        diagnostics.append(f"goal review {verdict}: {reason.strip()[:300]}")
+                    else:
+                        diagnostics.append(f"goal review {verdict}: reason unavailable")
+                elif result_status == "blocked":
+                    diagnostics.append("goal review missing: goal review not available")
+                for key in ("workflow_result_error", "workflow_error"):
+                    detail = evidence.get(key)
+                    if isinstance(detail, str) and detail.strip():
+                        diagnostics.append(f"{key.replace('_', ' ')}: {detail.strip()[:300]}")
+                summary = result.get("summary")
+                if isinstance(summary, str) and summary.strip():
+                    diagnostics.append(f"execution {result_status}: {summary.strip()[:300]}")
+                if diagnostics:
+                    return diagnostics
+                return [f"execution {result_status}: details unavailable"]
+            return [f"not ready: {state}"]
         if state not in READY_STATES:
             return [f"not ready: {state or 'missing state'}"]
         scheduler = item.get("scheduler") if isinstance(item.get("scheduler"), dict) else {}

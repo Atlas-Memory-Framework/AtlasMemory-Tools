@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import types
@@ -483,6 +484,140 @@ class AtlasWorkItemProviderTests(unittest.TestCase):
         self.assertIn("missing dependency: WI-9", states[1].blockers)
         self.assertIn("already claimed", states[2].blockers)
         self.assertIn("terminal state: done", states[3].blockers)
+
+    def test_blocked_goal_review_result_projects_recorded_verdict_and_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "work-items.json"
+            self.write_store(store_path, [{
+                "id": "WI-BLOCKED", "status": "blocked",
+                "scheduler": {"workflow_kind": "work-item"},
+                "result": {"status": "blocked", "returncode": 2,
+                    "summary": "Local workflow blocked: goal acceptance review failed",
+                    "evidence": {"goal_acceptance": {
+                        "verdict": "fail", "reason": "Acceptance criterion lacks evidence."}}},
+            }])
+            state = self.work_items.AtlasWorkItemOperationProvider(
+                self.work_items.AtlasWorkItemStore(store_path)).operation_states()[0]
+        self.assertFalse(state.ready)
+        self.assertTrue(any("goal review fail" in blocker and "Acceptance criterion lacks evidence." in blocker
+                            for blocker in state.blockers))
+
+    def test_blocked_execution_result_projects_concrete_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "work-items.json"
+            self.write_store(store_path, [{
+                "id": "WI-FAILED", "status": "blocked",
+                "result": {"status": "failed", "returncode": 1,
+                    "summary": "Worker failed: validation command returned 1"},
+            }])
+            state = self.work_items.AtlasWorkItemOperationProvider(
+                self.work_items.AtlasWorkItemStore(store_path)).operation_states()[0]
+        self.assertTrue(any("Worker failed: validation command returned 1" in blocker
+                            for blocker in state.blockers))
+
+    def test_blocked_goal_review_with_missing_reason_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "work-items.json"
+            self.write_store(store_path, [{
+                "id": "WI-MALFORMED", "status": "blocked",
+                "result": {"status": "blocked", "evidence": {
+                    "goal_acceptance": {"verdict": "unexpected", "reason": ["bad"]}}},
+            }])
+            state = self.work_items.AtlasWorkItemOperationProvider(
+                self.work_items.AtlasWorkItemStore(store_path)).operation_states()[0]
+        self.assertFalse(state.ready)
+        self.assertEqual(state.blockers, ["goal review inconclusive: reason unavailable"])
+
+    def test_ready_item_result_does_not_change_ready_projection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "work-items.json"
+            self.write_store(store_path, [{
+                "id": "WI-READY", "status": "ready",
+                "result": {"status": "blocked", "summary": "historical result"},
+            }])
+            state = self.work_items.AtlasWorkItemOperationProvider(
+                self.work_items.AtlasWorkItemStore(store_path)).operation_states()[0]
+        self.assertTrue(state.ready)
+        self.assertEqual(state.blockers, [])
+
+    def test_fresh_process_inspection_surfaces_block_reason_without_store_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "work-items.json"
+            self.write_store(store_path, [{
+                "id": "WI-BLOCKED", "status": "blocked",
+                "result": {"status": "blocked", "returncode": 2,
+                    "summary": "Local workflow blocked",
+                    "evidence": {"goal_acceptance": {
+                        "verdict": "fail", "reason": "Criterion lacks evidence."}}},
+            }])
+            before = store_path.read_bytes()
+            inspector = ROOT / "atlas-agent-work-item-inspect"
+            text_result = subprocess.run(
+                [sys.executable, str(inspector), str(store_path)], capture_output=True, text=True, check=True)
+            json_result = subprocess.run(
+                [sys.executable, str(inspector), str(store_path), "--json"], capture_output=True, text=True, check=True)
+            after = store_path.read_bytes()
+        self.assertIn("goal review fail: Criterion lacks evidence.", text_result.stdout)
+        projection = json.loads(json_result.stdout)
+        self.assertEqual(projection["items"][0]["blockers"], [
+            "goal review fail: Criterion lacks evidence.",
+            "execution blocked: Local workflow blocked",
+        ])
+        self.assertEqual(after, before)
+
+    def test_fresh_process_inspection_keeps_goal_and_worker_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "work-items.json"
+            self.write_store(store_path, [{
+                "id": "WI-MIXED", "status": "blocked",
+                "result": {"status": "blocked", "summary": "Worker failed: validation command returned 1",
+                    "evidence": {"goal_acceptance": {"verdict": "pass", "reason": "Criteria met."},
+                        "workflow_result_error": "Malformed role results: JSON parse failed"}},
+            }])
+            before = store_path.read_bytes()
+            inspector = ROOT / "atlas-agent-work-item-inspect"
+            outputs = [subprocess.run([sys.executable, str(inspector), str(store_path), *extra],
+                capture_output=True, text=True, check=True).stdout for extra in ([], ["--json"])]
+            after = store_path.read_bytes()
+        projection = json.loads(outputs[1])["items"][0]
+        self.assertFalse(projection["ready"])
+        self.assertTrue(any("goal review pass: Criteria met." in value for value in projection["blockers"]))
+        self.assertTrue(any("Malformed role results: JSON parse failed" in value for value in projection["blockers"]))
+        self.assertTrue(any("Worker failed: validation command returned 1" in value for value in projection["blockers"]))
+        self.assertIn("goal review pass: Criteria met.", outputs[0])
+        self.assertIn("Malformed role results: JSON parse failed", outputs[0])
+        self.assertEqual(after, before)
+
+    def test_fresh_process_inspection_surfaces_actual_worker_role_json_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            context = {"goal": "Review probe", "acceptance_criteria": ["Probe criterion"]}
+            operation = self.work_items.OperationState(
+                operation_id="probe", source_type="atlas_work_item", source_id="WI-PARSE-ERROR",
+                title="Review probe", state="running", ready=False, blockers=[],
+                metadata={"workflow_kind": "work-item", "team_template": "work-item-change-lifecycle"},
+                work_item_context=context,
+            )
+            child = "import os,pathlib;pathlib.Path(os.environ['ATLAS_TEAM_ROLE_RESULTS_FILE']).write_text('{');print('Worker failed: invalid role JSON')"
+            worker = self.work_items.LocalCommandOperationWorker(
+                [sys.executable, "-c", child], jobs_dir=root / "jobs",
+                templates_dir=ROOT / "team-templates")
+            result = worker.run(operation, root / "absent-store.json")
+            self.assertTrue(result.evidence.get("workflow_result_error"))
+            self.assertEqual(result.status, "blocked")
+            store_path = root / "work-items.json"
+            self.write_store(store_path, [{"id": "WI-PARSE-ERROR", "status": "blocked", "result": result.to_dict()}])
+            before = store_path.read_bytes()
+            inspector = ROOT / "atlas-agent-work-item-inspect"
+            outputs = [subprocess.run([sys.executable, str(inspector), str(store_path), *extra],
+                capture_output=True, text=True, check=True).stdout for extra in ([], ["--json"])]
+            after = store_path.read_bytes()
+        projection = json.loads(outputs[1])["items"][0]
+        self.assertFalse(projection["ready"])
+        expected_error = result.evidence["workflow_result_error"][:300]
+        self.assertTrue(any(expected_error in value for value in projection["blockers"]))
+        self.assertIn(expected_error, outputs[0])
+        self.assertEqual(after, before)
 
     def test_active_scope_conflict_blocks_overlapping_ready_item_but_allows_disjoint_scope(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
