@@ -269,6 +269,7 @@ class OperationState:
     base_branch: str = ""
     write_scope: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    work_item_context: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -413,6 +414,52 @@ class AtlasWorkItemOperationProvider:
         state = item_state(item)
         scheduler = item.get("scheduler") if isinstance(item.get("scheduler"), dict) else {}
         metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        # Keep prompt context explicit and bounded. Work-item records also carry
+        # claims, lifecycle, results, evidence, and arbitrary integration metadata;
+        # none of those belong in a role task packet.
+        context: dict[str, Any] = {"title": str(item.get("title") or source_id)}
+        for key in ("description", "body", "goal", "objective", "task"):
+            value = item.get(key)
+            if isinstance(value, str) and value.strip():
+                context[key] = value.strip()
+        for key in ("depends_on", "write_scope", "validation"):
+            values = list_value(scheduler.get(key) or item.get(key))
+            if values:
+                context[key] = values
+        for key in ("execution_repo", "base_branch"):
+            value = scheduler.get(key) or metadata.get(key) or item.get(key)
+            if isinstance(value, str) and value.strip():
+                if key == "execution_repo":
+                    try:
+                        parsed = urlsplit(value.strip())
+                    except ValueError:
+                        continue
+                    # Checkout identity belongs in prompts; remote URL userinfo
+                    # does not. Preserve the scheduler's original value separately.
+                    if parsed.netloc:
+                        value = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1]).geturl()
+                context[key] = value.strip()
+        for key in ("spec_path", "spec_hash", "source_id", "dispatch_mode"):
+            value = item.get(key) or metadata.get(key)
+            if isinstance(value, str) and value.strip():
+                context[key] = value.strip()
+        for key in ("required_gates", "files_out_of_scope", "acceptance_criteria"):
+            values = list_value(metadata.get(key) or item.get(key))
+            if values:
+                context[key] = values
+        source_plan = metadata.get("source_plan")
+        if isinstance(source_plan, dict):
+            plan_context = {
+                key: source_plan[key]
+                for key in ("path", "hash")
+                if isinstance(source_plan.get(key), str) and source_plan[key].strip()
+            }
+            if plan_context:
+                context["source_plan"] = plan_context
+        for key in ("manifest_leaf_id", "package_id", "package_hash"):
+            value = metadata.get(key) or item.get(key)
+            if isinstance(value, str) and value.strip():
+                context[key] = value.strip()
         labels = list_value(item.get("labels"))
         blockers = self.blockers(item, by_id or {})
         ready = state in READY_STATES and not blockers
@@ -444,6 +491,7 @@ class AtlasWorkItemOperationProvider:
                     scheduler.get("required_outputs") or metadata.get("required_outputs") or item.get("required_outputs")
                 ),
             },
+            work_item_context=context,
         )
 
     def blockers(self, item: dict[str, Any], by_id: dict[str, dict[str, Any]]) -> list[str]:
@@ -745,6 +793,7 @@ class LocalCommandOperationWorker:
             registry = self.load_agent_registry()
             work_item = {
                 "id": operation.source_id,
+                "title": operation.title,
                 "scheduler": {
                     "workflow_kind": workflow_kind,
                     "team_template": template_id,
@@ -787,6 +836,7 @@ class LocalCommandOperationWorker:
             team_run,
             registry=registry,
             agent_root=self.agent_root,
+            work_item_context=operation.work_item_context,
         )
         return {
             "team_template": template.id,
@@ -800,6 +850,7 @@ class LocalCommandOperationWorker:
             "team_run_status": team_run.status,
             "team_run": atlas_workflows.team_run_summary(template, team_run),
             "workflow_selection": atlas_workflows.compact_template_selection_report(selection_report),
+            "work_item_context": operation.work_item_context,
             "agent_registry_path": str(self.agent_registry_path) if self.agent_registry_path else "",
             "agent_root": str(self.agent_root) if self.agent_root else "",
         }
@@ -871,6 +922,7 @@ class LocalCommandOperationWorker:
                     team_run,
                     registry=registry,
                     agent_root=self.agent_root,
+                    work_item_context=workflow_evidence.get("work_item_context") or {},
                 )
             updated = dict(workflow_evidence)
             updated["team_role_results_path"] = str(role_results_path)

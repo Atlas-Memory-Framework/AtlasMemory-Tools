@@ -872,6 +872,7 @@ def role_task_packets(
     *,
     registry: AgentRegistry | None = None,
     agent_root: str | pathlib.Path | None = None,
+    work_item_context: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     missing = run.missing_outputs(template)
     roles_by_id = {role.id: role for role in template.roles}
@@ -894,6 +895,7 @@ def role_task_packets(
                 "run_id": run.id,
                 "template_id": template.id,
                 "work_item_id": run.work_item_id,
+                "work_item_context": dict(work_item_context or {}),
                 "role_id": role.id,
                 "label": role.label,
                 "phase_index": phase_by_role.get(role.id, 0),
@@ -943,10 +945,14 @@ def write_role_task_packets(
     *,
     registry: AgentRegistry | None = None,
     agent_root: str | pathlib.Path | None = None,
+    work_item_context: dict[str, Any] | None = None,
 ) -> None:
     pathlib.Path(path).write_text(
         json.dumps(
-            {"tasks": role_task_packets(template, run, registry=registry, agent_root=agent_root)},
+            {"tasks": role_task_packets(
+                template, run, registry=registry, agent_root=agent_root,
+                work_item_context=work_item_context,
+            )},
             indent=2,
             sort_keys=True,
         )

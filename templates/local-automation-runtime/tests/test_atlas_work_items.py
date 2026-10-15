@@ -38,6 +38,7 @@ class AtlasWorkItemProviderTests(unittest.TestCase):
         cls.add = load_script("atlas_work_item_add_test", "atlas-agent-work-item-add")
         cls.inspect = load_script("atlas_work_item_inspect_test", "atlas-agent-work-item-inspect")
         cls.requeue_stale = load_script("atlas_work_item_requeue_stale_test", "atlas-agent-work-item-requeue-stale")
+        cls.role_codex = load_script("atlas_role_codex_context_test", "atlas-agent-role-codex")
 
     def write_store(self, path: Path, items: list[dict]) -> None:
         path.write_text(json.dumps({"version": 1, "work_items": items}, indent=2) + "\n", encoding="utf-8")
@@ -239,6 +240,82 @@ class AtlasWorkItemProviderTests(unittest.TestCase):
         self.assertEqual(operations[0].metadata["team_template"], "planning-design-doc")
         self.assertEqual(operations[0].metadata["required_outputs"], ["threat_model"])
         self.assertTrue(operations[0].ready)
+
+    def test_work_item_context_reaches_initial_refreshed_and_resumed_role_prompts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_path = root / "work-items.json"
+            item = {
+                "id": "WI-context", "status": "ready", "title": "Implement bounded packet context",
+                "description": "Carry the actual source task into delegated reviewer prompts.",
+                "goal": "Review whether goals and scope survive the complete workflow lifecycle.",
+                "acceptance_criteria": ["The downstream reviewer sees the source goal."],
+                "validation": ["python3 -m unittest tests.test_atlas_work_items"],
+                "write_scope": ["templates/local-automation-runtime/atlas_work_items.py"],
+                "spec_path": "specs/packet-context.md", "spec_hash": "sha256:source-spec",
+                "metadata": {
+                    "source_kind": "plan-package", "manifest_leaf_id": "packet-context",
+                    "package_id": "pkg-context", "package_hash": "sha256:package",
+                    "source_plan": {"path": "plan.md", "hash": "sha256:plan", "secret": "drop-me"},
+                    "required_gates": ["reviewed"], "files_out_of_scope": ["secrets/"],
+                    "acceptance_criteria": ["The downstream reviewer sees the source goal."],
+                    "credential": "drop-me-too",
+                },
+                "scheduler": {
+                    "team_template": "review-evidence-gate", "workflow_kind": "review",
+                    "execution_repo": "https://username:placeholder@github.com/example/repo.git",
+                    "base_branch": "local-context",
+                },
+                "lifecycle": {"state": "ready", "private": "omit"},
+                "evidence": [{"private": "omit"}],
+            }
+            self.write_store(store_path, [item])
+            provider = self.work_items.AtlasWorkItemOperationProvider(self.work_items.AtlasWorkItemStore(store_path))
+            operation = provider.ready_operations()[0]
+            worker = self.work_items.LocalCommandOperationWorker(
+                None, jobs_dir=root / "jobs", templates_dir=ROOT / "team-templates"
+            )
+            job = root / "job"
+            job.mkdir()
+            evidence = worker.write_workflow_artifacts(operation, job, "first", store_path)
+            packet_path = Path(evidence["team_role_tasks_path"])
+            packet = json.loads(packet_path.read_text(encoding="utf-8"))["tasks"][0]
+            prompt = self.role_codex.build_prompt(packet, root / "result.json")
+            self.assertIn("Review whether goals and scope survive", prompt)
+            self.assertIn("templates/local-automation-runtime/atlas_work_items.py", prompt)
+            self.assertNotIn("drop-me", prompt)
+            self.assertNotIn("username:placeholder", prompt)
+            self.assertEqual(packet["work_item_context"]["execution_repo"], "https://github.com/example/repo.git")
+            self.assertEqual(packet["work_item_context"]["base_branch"], "local-context")
+            self.assertEqual(operation.execution_repo, item["scheduler"]["execution_repo"])
+
+            results_path = root / "role-results.json"
+            results_path.write_text(json.dumps([{
+                "role_id": "code-review", "status": "complete", "outputs": {
+                    "correctness_findings": "none", "regression_risks": "none", "test_gaps": "none",
+                },
+            }]), encoding="utf-8")
+            refreshed = worker.apply_workflow_role_results(evidence, results_path)
+            refreshed_packet = json.loads(packet_path.read_text(encoding="utf-8"))["tasks"][1]
+            self.assertEqual(refreshed_packet["work_item_context"], operation.work_item_context)
+            self.assertIn("Review whether goals and scope survive", self.role_codex.build_prompt(refreshed_packet, "result"))
+
+            # Persist the incomplete run exactly as the provider does so the next
+            # operation projection can resume it and regenerate the same context.
+            stored = self.read_items(store_path)[0]
+            stored["workflow_runs"] = [{
+                "team_run": json.loads(Path(refreshed["team_run_path"]).read_text(encoding="utf-8")),
+                "artifacts": {"team_run_path": refreshed["team_run_path"]},
+            }]
+            self.write_store(store_path, [stored])
+            resumed_operation = provider.project(stored)
+            resume_job = root / "resume-job"
+            resume_job.mkdir()
+            resumed = worker.write_workflow_artifacts(resumed_operation, resume_job, "second", store_path)
+            resumed_tasks = json.loads(Path(resumed["team_role_tasks_path"]).read_text(encoding="utf-8"))["tasks"]
+            self.assertTrue(resumed["workflow_resumed"])
+            self.assertEqual(resumed_tasks[1]["work_item_context"], operation.work_item_context)
+            self.assertIn("Review whether goals and scope survive", self.role_codex.build_prompt(resumed_tasks[1], "result"))
 
     def test_add_work_item_cli_creates_ready_item_with_scheduler_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

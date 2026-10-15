@@ -128,6 +128,62 @@ class AtlasRoleRunnerTests(unittest.TestCase):
 
         self.assertEqual(hydrated["consumed_role_results"]["author"]["outputs"]["summary"], "done")
 
+    def test_resumed_runner_keeps_prior_declared_dependency_and_overlays_current_result(self) -> None:
+        if not shutil.which("python3"):
+            self.skipTest("python3 command unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tasks = root / "tasks.json"
+            results = root / "role-results.json"
+            config = root / "commands.json"
+            results_dir = root / "resumed-run"
+            old_implementation = {
+                "role_id": "implementation", "status": "complete",
+                "outputs": {"changed_files": "src/feature.py", "design_decision": "keep API stable"},
+            }
+            current_author = {
+                "role_id": "author", "status": "complete", "outputs": {"summary": "latest summary"},
+            }
+            tasks.write_text(json.dumps({"tasks": [
+                {"role_id": "implementation", "status": "complete", "consumes": [], "missing_outputs": []},
+                {"role_id": "author", "status": "pending", "consumes": [], "must_produce": ["summary"], "missing_outputs": ["summary"]},
+                {
+                    "role_id": "reviewer", "phase_index": 2, "status": "pending",
+                    "consumes": ["implementation", "author"], "must_produce": ["decision"],
+                    "missing_outputs": ["decision"], "dependency_blockers": [],
+                    "consumed_role_results": {
+                        "implementation": old_implementation,
+                        "author": {"role_id": "author", "status": "complete", "outputs": {"summary": "stale summary"}},
+                        "unrelated": {"role_id": "unrelated", "status": "complete", "outputs": {"note": "exclude"}},
+                    },
+                },
+            ]}), encoding="utf-8")
+            results.write_text(json.dumps([current_author, {
+                "role_id": "unrelated", "status": "complete", "outputs": {"secret": "exclude"},
+            }]), encoding="utf-8")
+            config.write_text(json.dumps({"roles": {"reviewer": [
+                "python3", "-c",
+                "import json,os; t=json.load(open(os.environ['ATLAS_ROLE_TASK_FILE'])); "
+                "json.dump({'status':'complete','outputs':{'decision':json.dumps(t['consumed_role_results'],sort_keys=True)}}, "
+                "open(os.environ['ATLAS_ROLE_RESULT_FILE'],'w'))",
+            ]}}), encoding="utf-8")
+
+            rc = self.runner.main([
+                "--tasks", str(tasks), "--results", str(results), "--command-config", str(config),
+                "--results-dir", str(results_dir),
+            ])
+            role_task = json.loads((results_dir / "reviewer.task.json").read_text(encoding="utf-8"))
+            saved_results = json.loads(results.read_text(encoding="utf-8"))
+
+        consumed = role_task["consumed_role_results"]
+        self.assertEqual(rc, 0)
+        self.assertEqual(set(consumed), {"implementation", "author"})
+        self.assertEqual(consumed["implementation"]["outputs"]["design_decision"], "keep API stable")
+        self.assertEqual(consumed["author"]["outputs"]["summary"], "latest summary")
+        reviewer_result = next(result for result in saved_results if result["role_id"] == "reviewer")
+        self.assertIn("keep API stable", reviewer_result["outputs"]["decision"])
+        self.assertNotIn("unrelated", reviewer_result["outputs"]["decision"])
+
     def test_runner_executes_dependency_ordered_roles_and_appends_results(self) -> None:
         if not shutil.which("python3"):
             self.skipTest("python3 command unavailable")

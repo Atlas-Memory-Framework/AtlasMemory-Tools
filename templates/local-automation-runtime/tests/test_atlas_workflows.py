@@ -663,6 +663,16 @@ class AtlasWorkflowTemplateTests(unittest.TestCase):
         self.assertIsNotNone(selected)
         assert selected is not None
         self.assertEqual(selected.id, "work-item-change-lifecycle")
+        self.assertEqual(
+            selected.role_phases(),
+            [["implementation"], ["test-runner"], ["code-review", "semantic-alignment"], ["evidence-rollup"]],
+        )
+        run = self.workflows.TeamRun.start(run_id="local-change", template=selected, work_item_id="WI-1")
+        packets = {packet["role_id"]: packet for packet in self.workflows.role_task_packets(selected, run)}
+        self.assertEqual(packets["test-runner"]["consumes"], ["implementation"])
+        for role in ("code-review", "semantic-alignment"):
+            self.assertEqual(packets[role]["consumes"], ["implementation", "test-runner"])
+            self.assertTrue(packets[role]["dependency_blockers"])
 
     def test_default_review_and_validation_templates_are_valid_and_selectable(self) -> None:
         templates = self.workflows.load_team_templates(ROOT / "team-templates")

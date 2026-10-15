@@ -151,11 +151,22 @@ def results_by_role_from_file(path: str | pathlib.Path) -> dict[str, dict[str, A
 
 def attach_consumed_role_results(task: dict[str, Any], results_by_role: dict[str, dict[str, Any]]) -> dict[str, Any]:
     hydrated = dict(task)
-    consumed = {
-        str(role_id): results_by_role[str(role_id)]
-        for role_id in hydrated.get("consumes") or []
-        if str(role_id) in results_by_role
-    }
+    declared = [str(role_id) for role_id in hydrated.get("consumes") or []]
+    prepopulated = hydrated.get("consumed_role_results")
+    prepopulated = prepopulated if isinstance(prepopulated, dict) else {}
+    consumed: dict[str, dict[str, Any]] = {}
+    for role_id in declared:
+        # Resumed workflow packets can carry dependency results from earlier
+        # jobs. Retain those unless this job has a well-formed newer result.
+        for source in (prepopulated, results_by_role):
+            result = source.get(role_id)
+            if (
+                isinstance(result, dict)
+                and str(result.get("role_id") or "") == role_id
+                and isinstance(result.get("status"), str)
+                and isinstance(result.get("outputs"), dict)
+            ):
+                consumed[role_id] = result
     hydrated["consumed_role_results"] = consumed
     return hydrated
 

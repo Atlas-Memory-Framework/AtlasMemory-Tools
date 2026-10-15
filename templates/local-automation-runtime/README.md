@@ -95,7 +95,7 @@ Run the full unattended loop:
 
 The unattended loop first reconciles stale lifecycle labels and Project epic status, promotes dependency-gated one-point stories whose upstream issues/PRs and manual gates are complete, then dispatches issue workers, reviews local-agent PRs, runs local/deployed validation where configured, repairs PRs labeled `agent:needs-repair`, and finalizes only PRs with `agent:review-approved`.
 
-Run the Atlas-owned local work-item bootstrap lane without touching GitHub:
+Run the local work-item bootstrap lane without touching GitHub:
 
 ```bash
 ./atlas-agent-orchestrator --once --atlas-work-items ./work-items.json
@@ -117,6 +117,24 @@ result evidence. During command execution, workflow-aware commands receive `ATLA
 outputs, missing outputs, phase index, acceptance criteria, and any completed `consumed_role_results` for roles listed in
 `consumes`. Phase indexes come from the template dependency graph: roles in the same phase are dependency-independent,
 and later phases wait for earlier consumed outputs.
+Each role packet includes `work_item_context`: the work item's title, substantive task/goal text, acceptance criteria,
+validation commands, scope, checkout/base identity, and plan/spec references when supplied. This explicit projection
+excludes lifecycle, claim, result, evidence, and unrelated metadata. It is carried through role-result refresh and resume,
+and the Codex wrapper includes it in the prompt. Reference paths are context for the worker; the runtime does not load
+their contents or verify their hashes here. Supply an explicit local checkout path and substantive instructions before
+real execution. Changes to a queued item's goals do not invalidate previously completed roles automatically.
+
+The `work-item-change-lifecycle` template runs implementation, then tests, then independent code and goal-alignment
+reviews, then evidence rollup. Both reviewers consume implementation and test results. Completion means the declared
+output contracts are satisfied; a non-empty review result is not itself an acceptance decision. Evaluate actual behavior
+against the original goals and route negative findings before accepting a change.
+
+This is external bootstrap tooling, separate from Atlas-native runtime capability. Queue state, scheduling, packets, and
+results stay local in this lane. A source checkout may use Azure Repos while local task identity remains local; this lane
+does not fetch or publish source changes. Existing Azure Board records and Azure-origin operation identities are rejected
+by the generic provider because they require the Azure worker's authority checks. The Azure adapter still reads Boards;
+API pacing/caching there does not remove that dependency. Do not relabel remote work items to bypass its guards.
+
 `config/agent-registry.example.json` seeds the registry-style references used by the checked-in workflow templates. It is
 not an executor by itself; it lets operators validate that template roles point at named specialist agent profiles before
 they bind those roles to concrete local commands or Codex profiles.
@@ -249,6 +267,15 @@ template roles to `./atlas-agent-role-codex`, which prepares a role-specific pro
 closed unless the command is changed to include `--execute`. This makes the Codex invocation boundary explicit before
 role output becomes lifecycle evidence. Actual execution also requires `--allow-execute` on the wrapper command or
 `ATLAS_ROLE_CODEX_ALLOW_EXECUTE=true`, and uses `AGENT_CODEX_WORKFLOW_ROLE_*` profile/model/extra-args/timeout settings.
+
+For explicit per-role model sizing, map each role to the wrapper with a distinct `--profile-kind`, such as
+`["./atlas-agent-role-codex", "--profile-kind", "implementation"]`. Existing configuration keys then select
+`AGENT_CODEX_IMPLEMENTATION_MODEL`, `AGENT_CODEX_IMPLEMENTATION_PROFILE`, and `AGENT_CODEX_IMPLEMENTATION_EXTRA_ARGS`.
+Use separate kinds for decomposition and goal review. Verify the model identifier, effective argv, account and billing
+route before enabling execution; an example model name or an available CLI does not establish that route. The local
+lane does not classify task difficulty or choose a cheaper model automatically. Size the task packet to the selected
+model and retain independent evaluation of the original goals. Neither a routing change nor a completed workflow
+qualifies an unattended lane without a representative evaluated canary.
 
 Try the local bootstrap path without GitHub or Codex execution:
 
