@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import copy
+import contextlib
 import hashlib
 import json
 import sys
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 RUNTIME = Path(__file__).resolve().parents[1]
@@ -14,6 +18,7 @@ if str(RUNTIME) not in sys.path:
 
 import atlas_supervised_handoff as handoff
 import atlas_workflows
+import atlas_work_items
 
 
 class SupervisedHandoffPureContractTests(unittest.TestCase):
@@ -275,6 +280,345 @@ class SupervisedHandoffPureContractTests(unittest.TestCase):
             handoff.prepare_role_handoff(item=item, claim=claim, supervisor_id="supervisor:test",
                 context=bad_context, template=self.template, run=self.make_run(), checkout="/repo/atlas",
                 revision="a" * 40, generation=1, handoff_id="00000000-0000-4000-8000-000000000002", prior_run_snapshot_hash="b" * 64)
+
+
+class SupervisedHandoffPersistenceTests(SupervisedHandoffPureContractTests):
+    def make_persistent_fixture(self, root: Path, *, source_id: str = "WI-PERSIST"):
+        checkout = root / "checkout"
+        checkout.mkdir()
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        subprocess.run(["git", "-C", str(checkout), "-c", "user.name=Fixture", "-c",
+                        "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "base"], check=True)
+        revision = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"],
+                                  check=True, capture_output=True, text=True).stdout.strip()
+        store_path = root / "queue.json"
+        claim = {"claimed_by": "supervisor:test", "claimed_at": "2026-10-15T12:00:00Z", "pid": 123}
+        item = {
+            "id": source_id, "title": self.context["title"], "description": self.context["goal"],
+            "status": "running", "state": "running", "claim": claim,
+            "scheduler": {"execution_repo": str(checkout), "workflow_kind": "work-item",
+                "team_template": "work-item-change-lifecycle", "write_scope": ["src/adapter.py", "tests/test_adapter.py"]},
+            "metadata": {"acceptance_criteria": self.context["acceptance_criteria"],
+                "local_execution_v1": self.context["local_execution_v1"]},
+            "lifecycle": {"state": "running", "rework_count": 0},
+        }
+        store_path.write_text(json.dumps({"version": 1, "work_items": [item]}))
+        provider = atlas_work_items.AtlasWorkItemOperationProvider(
+            atlas_work_items.AtlasWorkItemStore(store_path), claimed_by="supervisor:test")
+        worker = atlas_work_items.LocalCommandOperationWorker(None,
+            jobs_dir=root / "jobs", templates_dir=RUNTIME / "team-templates")
+        return store_path, provider, worker, revision
+
+    def _first_role_result(self, prepared: dict, status: str = "complete", marker: str = "verified") -> bytes:
+        role_id = prepared["binding"]["role_id"]
+        role = next(role for role in self.template.roles if role.id == role_id)
+        record = {"role_id": role_id, "status": status,
+            "outputs": {key: f"{marker} {key}" for key in role.must_produce},
+            "evidence": ["fixture evidence"], "notes": marker, "contract_issues": [],
+            "goal_review": None}
+        return json.dumps({"role_results": [record]}, sort_keys=True).encode()
+
+    def _envelope_for(self, prepared: dict, raw: bytes, invocation: str = "task:fixture") -> dict:
+        binding = prepared["binding"]
+        assignment = binding["role_assignment"]
+        return {"binding": binding, "host_receipt": {"invocation_id": invocation,
+            "transport": "supervised_in_app", "checkout": binding["checkout"],
+            "revision": binding["revision"], "model": assignment["model"],
+            "reasoning": assignment["reasoning"]}, "result_sha256": hashlib.sha256(raw).hexdigest()}
+
+    def _install_other_pending(self, store_path: Path, source_id: str) -> bytes:
+        payload = json.loads(store_path.read_text())
+        other = copy.deepcopy(next(item for item in payload["work_items"] if item["id"] == source_id))
+        other["id"] = "WI-OTHER-PENDING"
+        other["supervised_handoff_v1"]["pending"]["binding"]["work_item_id"] = other["id"]
+        payload["work_items"].append(other)
+        store_path.write_text(json.dumps(payload))
+        return store_path.read_bytes()
+
+    def test_global_pending_blocks_resume_and_unaccepted_import(self) -> None:
+        for action in ("prepare", "import"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                store_path, provider, worker, revision = self.make_persistent_fixture(root)
+                prepared = handoff.prepare_handoff(provider, worker, source_id="WI-PERSIST", expected_revision=revision)
+                raw = self._first_role_result(prepared)
+                envelope = self._envelope_for(prepared, raw)
+                self._install_other_pending(store_path, "WI-PERSIST")
+                before = store_path.read_bytes()
+                with self.assertRaises(handoff.HandoffRefusal):
+                    if action == "prepare":
+                        handoff.prepare_handoff(provider, worker, source_id="WI-PERSIST", expected_revision=revision)
+                    else:
+                        handoff.ingest_handoff(provider, worker, envelope=envelope, result_bytes=raw)
+                self.assertEqual(store_path.read_bytes(), before)
+
+    def test_other_pending_added_during_staging_blocks_import_publication(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            store_path, provider, worker, revision = self.make_persistent_fixture(root)
+            prepared = handoff.prepare_handoff(provider, worker, source_id="WI-PERSIST", expected_revision=revision)
+            raw = self._first_role_result(prepared)
+            envelope = self._envelope_for(prepared, raw)
+            original = worker.apply_workflow_role_results
+            baseline = []
+            def interleave(evidence, result_path):
+                updated = original(evidence, result_path)
+                baseline.append(self._install_other_pending(store_path, "WI-PERSIST"))
+                return updated
+            with mock.patch.object(worker, "apply_workflow_role_results", side_effect=interleave):
+                with self.assertRaises(handoff.HandoffRefusal):
+                    handoff.ingest_handoff(provider, worker, envelope=envelope, result_bytes=raw)
+            self.assertEqual(store_path.read_bytes(), baseline[0])
+
+    def test_staged_artifact_and_original_result_bytes_are_rechecked_before_save(self) -> None:
+        for drift in ("team-run.json", "original-role-results.json"):
+            with self.subTest(drift=drift), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                store_path, provider, worker, revision = self.make_persistent_fixture(root)
+                prepared = handoff.prepare_handoff(provider, worker, source_id="WI-PERSIST", expected_revision=revision)
+                raw = self._first_role_result(prepared)
+                envelope = self._envelope_for(prepared, raw)
+                before = store_path.read_bytes()
+                original_lock = provider.store.lock
+                @contextlib.contextmanager
+                def mutate_staged_then_lock():
+                    staged = next((root / "jobs").glob(f"supervised-import-*/{drift}"))
+                    staged.write_bytes(staged.read_bytes() + b"\n")
+                    with original_lock():
+                        yield
+                with mock.patch.object(provider.store, "lock", side_effect=mutate_staged_then_lock):
+                    with self.assertRaises(handoff.HandoffRefusal):
+                        handoff.ingest_handoff(provider, worker, envelope=envelope, result_bytes=raw)
+                self.assertEqual(store_path.read_bytes(), before)
+
+    def test_template_and_reserved_artifact_drift_refuse_without_queue_publication(self) -> None:
+        for drift in ("template", "artifact-during-staging"):
+            with self.subTest(drift=drift), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                store_path, provider, worker, revision = self.make_persistent_fixture(root)
+                prepared = handoff.prepare_handoff(provider, worker, source_id="WI-PERSIST", expected_revision=revision)
+                raw = self._first_role_result(prepared)
+                envelope = self._envelope_for(prepared, raw)
+                if drift == "template":
+                    templates = root / "templates"
+                    import shutil
+                    shutil.copytree(RUNTIME / "team-templates", templates)
+                    worker.templates_dir = templates
+                    template_path = templates / "work-item-change-lifecycle.json"
+                    template_data = json.loads(template_path.read_text())
+                    template_data["roles"][0]["must_produce"].append("drifted_output")
+                    template_path.write_text(json.dumps(template_data))
+                before = store_path.read_bytes()
+                if drift == "template":
+                    with self.assertRaises(handoff.HandoffRefusal):
+                        handoff.ingest_handoff(provider, worker, envelope=envelope, result_bytes=raw)
+                else:
+                    original = worker.apply_workflow_role_results
+                    def mutate_reserved(evidence, result_path):
+                        reserved = Path(prepared["artifacts"]["team_run_path"])
+                        reserved.write_bytes(reserved.read_bytes() + b"\n")
+                        return original(evidence, result_path)
+                    with mock.patch.object(worker, "apply_workflow_role_results", side_effect=mutate_reserved):
+                        with self.assertRaises(handoff.HandoffRefusal):
+                            handoff.ingest_handoff(provider, worker, envelope=envelope, result_bytes=raw)
+                self.assertEqual(store_path.read_bytes(), before)
+
+    def test_publication_save_failure_leaves_pending_reservation_and_old_run_intact(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            store_path, provider, worker, revision = self.make_persistent_fixture(root)
+            prepared = handoff.prepare_handoff(provider, worker, source_id="WI-PERSIST", expected_revision=revision)
+            raw = self._first_role_result(prepared)
+            envelope = self._envelope_for(prepared, raw)
+            before_queue = store_path.read_bytes()
+            run_path = Path(prepared["artifacts"]["team_run_path"])
+            before_run = run_path.read_bytes()
+            with mock.patch.object(provider.store, "save", side_effect=OSError("simulated publication interruption")):
+                with self.assertRaises(OSError):
+                    handoff.ingest_handoff(provider, worker, envelope=envelope, result_bytes=raw)
+            self.assertEqual(store_path.read_bytes(), before_queue)
+            self.assertEqual(run_path.read_bytes(), before_run)
+            live = atlas_work_items.AtlasWorkItemStore(store_path).load()["work_items"][0]
+            self.assertEqual(live["supervised_handoff_v1"]["pending"]["binding"], prepared["binding"])
+
+    def test_interleaved_conflicting_import_is_refused_after_winner_commits(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            store_path, provider, worker, revision = self.make_persistent_fixture(root)
+            prepared = handoff.prepare_handoff(provider, worker, source_id="WI-PERSIST", expected_revision=revision)
+            first = self._first_role_result(prepared, marker="winning result")
+            second = self._first_role_result(prepared, marker="conflicting result")
+            first_envelope = self._envelope_for(prepared, first, "task:winner")
+            second_envelope = self._envelope_for(prepared, second, "task:conflict")
+            original = worker.apply_workflow_role_results
+            winner = []
+            def interleave(evidence, result_path):
+                if not winner:
+                    winner.append(None)
+                    winner[0] = handoff.ingest_handoff(provider, worker, envelope=first_envelope, result_bytes=first)
+                return original(evidence, result_path)
+            with mock.patch.object(worker, "apply_workflow_role_results", side_effect=interleave):
+                with self.assertRaises(handoff.HandoffRefusal):
+                    handoff.ingest_handoff(provider, worker, envelope=second_envelope, result_bytes=second)
+            self.assertEqual(winner[0]["status"], "accepted")
+            item = atlas_work_items.AtlasWorkItemStore(store_path).load()["work_items"][0]
+            self.assertEqual(item["supervised_handoff_v1"]["accepted"][prepared["binding"]["handoff_id"]]["result_sha256"],
+                hashlib.sha256(first).hexdigest())
+
+    def test_maintained_goal_pass_completes_and_goal_failure_stays_blocked(self) -> None:
+        for verdict, expected in (("pass", "done"), ("fail", "blocked")):
+            with self.subTest(verdict=verdict), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                store_path, provider, worker, revision = self.make_persistent_fixture(root)
+                prepared = handoff.prepare_handoff(provider, worker, source_id="WI-PERSIST", expected_revision=revision)
+                old_generations = []
+                for expected_role in ("implementation", "test-runner", "code-review", "semantic-alignment", "evidence-rollup"):
+                    self.assertEqual(prepared["binding"]["role_id"], expected_role)
+                    prior_bytes = {path: Path(path).read_bytes() for path in prepared["artifacts"].values()}
+                    old_generations.append(prior_bytes)
+                    role = next(role for role in self.template.roles if role.id == expected_role)
+                    record = {"role_id": expected_role, "status": "complete",
+                        "outputs": {key: f"valid {key}" for key in role.must_produce},
+                        "evidence": ["fixture evidence"], "notes": "verified", "contract_issues": [],
+                        "goal_review": ({"verdict": verdict, "reason": "Reviewed frozen criteria.",
+                            "evidence": ["Observed each criterion."]} if role.goal_gate else None)}
+                    raw = json.dumps({"role_results": [record]}, sort_keys=True).encode()
+                    envelope = self._envelope_for(prepared, raw, f"task:{expected_role}")
+                    receipt = handoff.ingest_handoff(provider, worker, envelope=envelope, result_bytes=raw)
+                    self.assertEqual(receipt["status"], "accepted")
+                    for snapshot in old_generations:
+                        for path, contents in snapshot.items():
+                            self.assertEqual(Path(path).read_bytes(), contents)
+                    current = atlas_work_items.AtlasWorkItemStore(store_path).load()["work_items"][0]
+                    if current["state"] in {"done", "blocked"}:
+                        break
+                    operation = provider.ready_operations()[0]
+                    self.assertIsNotNone(provider.claim(operation))
+                    prepared = handoff.prepare_handoff(provider, worker, source_id="WI-PERSIST", expected_revision=revision)
+                final_item = atlas_work_items.AtlasWorkItemStore(store_path).load()["work_items"][0]
+                self.assertEqual(final_item["state"], expected)
+                self.assertEqual(atlas_work_items.accepted_dependency(final_item), verdict == "pass")
+
+    def test_prepare_resume_import_and_duplicate_are_fenced_and_persistent(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            subprocess.run(["git", "-C", str(checkout), "-c", "user.name=Fixture", "-c",
+                            "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "base"], check=True)
+            revision = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"],
+                                      check=True, capture_output=True, text=True).stdout.strip()
+            store_path = root / "queue.json"
+            claim = {"claimed_by": "supervisor:test", "claimed_at": "2026-10-15T12:00:00Z", "pid": 123}
+            item = {
+                "id": "WI-PERSIST", "title": self.context["title"], "description": self.context["goal"],
+                "status": "running", "state": "running", "claim": claim,
+                "scheduler": {"execution_repo": str(checkout), "workflow_kind": "work-item",
+                    "team_template": "work-item-change-lifecycle", "write_scope": ["src/adapter.py", "tests/test_adapter.py"]},
+                "metadata": {"acceptance_criteria": self.context["acceptance_criteria"],
+                    "local_execution_v1": self.context["local_execution_v1"]},
+                "lifecycle": {"state": "running", "rework_count": 0},
+            }
+            store_path.write_text(json.dumps({"version": 1, "work_items": [item]}))
+            provider = atlas_work_items.AtlasWorkItemOperationProvider(
+                atlas_work_items.AtlasWorkItemStore(store_path), claimed_by="supervisor:test")
+            worker = atlas_work_items.LocalCommandOperationWorker(None,
+                jobs_dir=root / "jobs", templates_dir=RUNTIME / "team-templates")
+            first = handoff.prepare_handoff(provider, worker, source_id="WI-PERSIST", expected_revision=revision)
+            reserved_bytes = store_path.read_bytes()
+            live_payload = json.loads(reserved_bytes)
+            live_payload["work_items"][0]["claim"]["claimed_by"] = "foreign-supervisor"
+            store_path.write_text(json.dumps(live_payload))
+            with self.assertRaises(handoff.HandoffRefusal):
+                handoff.prepare_handoff(provider, worker, source_id="WI-PERSIST", expected_revision=revision)
+            store_path.write_bytes(reserved_bytes)
+            with self.assertRaises(handoff.HandoffRefusal):
+                handoff.prepare_handoff(provider, worker, source_id="WI-PERSIST", expected_revision="f" * 40)
+            reserved_run = Path(first["artifacts"]["team_run_path"])
+            saved_run_bytes = reserved_run.read_bytes()
+            reserved_run.write_bytes(saved_run_bytes + b" ")
+            with self.assertRaises(handoff.HandoffRefusal):
+                handoff.prepare_handoff(provider, worker, source_id="WI-PERSIST", expected_revision=revision)
+            reserved_run.write_bytes(saved_run_bytes)
+            second = handoff.prepare_handoff(provider, worker, source_id="WI-PERSIST", expected_revision=revision)
+            self.assertEqual(first, second)
+            self.assertEqual(store_path.read_bytes(), reserved_bytes)
+            role = first["binding"]["role_id"]
+            raw = json.dumps({"role_results": [{"role_id": role, "status": "complete",
+                "outputs": {key: f"verified {key}" for key in next(r for r in self.template.roles if r.id == role).must_produce},
+                "evidence": ["fixture evidence"], "notes": "completed", "contract_issues": [],
+                "goal_review": None}]}, sort_keys=True).encode()
+            binding = first["binding"]
+            assignment = binding["role_assignment"]
+            envelope = {"binding": binding, "host_receipt": {"invocation_id": "task:fixture",
+                "transport": "supervised_in_app", "checkout": binding["checkout"],
+                "revision": binding["revision"], "model": assignment["model"],
+                "reasoning": assignment["reasoning"]}, "result_sha256": hashlib.sha256(raw).hexdigest()}
+            accepted = handoff.ingest_handoff(provider, worker, envelope=envelope, result_bytes=raw)
+            committed_bytes = store_path.read_bytes()
+            self.assertEqual(accepted["status"], "accepted")
+            foreign_provider = atlas_work_items.AtlasWorkItemOperationProvider(
+                atlas_work_items.AtlasWorkItemStore(store_path), claimed_by="different-supervisor")
+            with self.assertRaises(handoff.HandoffRefusal):
+                handoff.ingest_handoff(foreign_provider, worker, envelope=envelope, result_bytes=raw)
+            changed_raw = raw + b" "
+            changed_envelope = copy.deepcopy(envelope)
+            changed_envelope["result_sha256"] = hashlib.sha256(changed_raw).hexdigest()
+            with self.assertRaises(handoff.HandoffRefusal):
+                handoff.ingest_handoff(provider, worker, envelope=changed_envelope, result_bytes=changed_raw)
+            self.assertEqual(store_path.read_bytes(), committed_bytes)
+            self.assertEqual(handoff.ingest_handoff(provider, worker, envelope=envelope, result_bytes=raw)["status"], "duplicate")
+            self.assertEqual(store_path.read_bytes(), committed_bytes)
+            committed = atlas_work_items.AtlasWorkItemStore(store_path).load()["work_items"][0]
+            self.assertEqual(committed["state"], "ready")
+            self.assertNotIn("pending", committed["supervised_handoff_v1"])
+            self.assertIn(binding["handoff_id"], committed["supervised_handoff_v1"]["accepted"])
+            next_operation = provider.ready_operations()[0]
+            self.assertIsNotNone(provider.claim(next_operation))
+            next_handoff = handoff.prepare_handoff(provider, worker, source_id="WI-PERSIST", expected_revision=revision)
+            self.assertEqual(next_handoff["binding"]["role_id"], "test-runner")
+            saved_run = json.loads(Path(next_handoff["artifacts"]["team_run_path"]).read_text())
+            self.assertEqual(saved_run["role_results"]["implementation"]["status"], "complete")
+
+    def test_missing_execution_checkout_refuses_without_queue_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            store_path = root / "queue.json"
+            claim = {"claimed_by": "supervisor:test", "claimed_at": "2026-10-15T12:00:00Z", "pid": 123}
+            item = {"id": "WI-NO-CHECKOUT", "title": self.context["title"], "status": "running",
+                "claim": claim, "scheduler": {"execution_repo": "", "workflow_kind": "work-item",
+                    "team_template": "work-item-change-lifecycle"},
+                "metadata": {"acceptance_criteria": self.context["acceptance_criteria"],
+                    "local_execution_v1": self.context["local_execution_v1"]},
+                "lifecycle": {"state": "running", "rework_count": 0}}
+            store_path.write_text(json.dumps({"version": 1, "work_items": [item]}))
+            provider = atlas_work_items.AtlasWorkItemOperationProvider(
+                atlas_work_items.AtlasWorkItemStore(store_path), claimed_by="supervisor:test")
+            worker = atlas_work_items.LocalCommandOperationWorker(None, jobs_dir=root / "jobs",
+                templates_dir=RUNTIME / "team-templates")
+            before = store_path.read_bytes()
+            with self.assertRaises(handoff.HandoffRefusal):
+                handoff.prepare_handoff(provider, worker, source_id="WI-NO-CHECKOUT", expected_revision="a" * 40)
+            self.assertEqual(store_path.read_bytes(), before)
+
+    def test_persistence_selects_eligible_phase_not_raw_template_order(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            store_path, provider, worker, revision = self.make_persistent_fixture(root)
+            templates = root / "templates"
+            import shutil
+            shutil.copytree(RUNTIME / "team-templates", templates)
+            worker.templates_dir = templates
+            template_path = templates / "work-item-change-lifecycle.json"
+            template_data = json.loads(template_path.read_text())
+            template_data["roles"][0], template_data["roles"][1] = template_data["roles"][1], template_data["roles"][0]
+            parsed = atlas_workflows.TeamTemplate.from_dict(template_data)
+            self.assertEqual(parsed.validate(), [])
+            self.assertEqual(parsed.role_phases()[0], ["implementation"])
+            template_path.write_text(json.dumps(template_data))
+            prepared = handoff.prepare_handoff(provider, worker, source_id="WI-PERSIST", expected_revision=revision)
+            self.assertEqual(prepared["binding"]["role_id"], "implementation")
 
 
 if __name__ == "__main__":

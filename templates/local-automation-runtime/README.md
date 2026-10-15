@@ -286,6 +286,143 @@ outputs. The checked-in example config is a safe failing stub; replace it with p
 agent commands before treating role output as evidence. Completed workflow runs are also copied into the work item under
 `workflow_runs`, including a compact run summary and rollup markdown snapshot.
 
+### Supervised in-app role handoffs
+
+The supervised handoff adapter is a local Python library, not a dispatcher. Use
+one persistent `claimed_by` identity, an explicitly configured checkout, the
+existing provider/store, and a worker with `command=None`. For example, set the
+paths and work-item ID for your installation, then run this in the runtime
+environment:
+
+```python
+from pathlib import Path
+import hashlib
+import json
+import subprocess
+import sys
+
+runtime = Path("/path/to/local-automation-runtime").resolve()
+sys.path.insert(0, str(runtime))
+import atlas_supervised_handoff as handoff
+import atlas_work_items
+
+store_path = Path("/path/to/work-items.json")
+jobs_dir = Path("/path/to/local-jobs")
+checkout = Path("/path/to/execution-checkout").resolve()
+source_id = "WI-123"
+supervisor_id = "operator:atlas-local-handoff"  # Keep this identity across restarts.
+
+store = atlas_work_items.AtlasWorkItemStore(store_path)
+provider = atlas_work_items.AtlasWorkItemOperationProvider(store, claimed_by=supervisor_id)
+worker = atlas_work_items.LocalCommandOperationWorker(
+    command=None,
+    jobs_dir=jobs_dir,
+    templates_dir=runtime / "team-templates",
+    # Set these only when the selected roles use your local registry/agent files.
+    agent_registry_path=runtime / "config" / "agent-registry.json",
+    agent_root=runtime,
+)
+
+# The queue's configured execution_repo must explicitly identify this checkout.
+# The wrapper independently verifies repository root and full HEAD before use.
+head = subprocess.run(
+    ["git", "--no-optional-locks", "-C", str(checkout), "rev-parse", "--verify", "HEAD"],
+    check=True, capture_output=True, text=True, timeout=5,
+).stdout.strip()
+payload = store.load()
+item = next(item for item in payload["work_items"] if atlas_work_items.item_id(item) == source_id)
+state = atlas_work_items.item_state(item)
+if state == "ready":
+    operation = next(op for op in provider.operation_states() if op.source_id == source_id)
+    if not operation.ready:
+        raise RuntimeError(f"work item is not claimable: {operation.blockers}")
+    if provider.claim(operation) is None:  # One explicit claim, before reservation.
+        raise RuntimeError("claim lost a concurrent readiness race; inspect the queue")
+elif state == "running":
+    claim = item.get("claim") if isinstance(item.get("claim"), dict) else {}
+    if claim.get("claimed_by") != supervisor_id:
+        raise RuntimeError("active claim belongs to another supervisor; stop")
+else:
+    raise RuntimeError(f"expected ready or this supervisor's running item, got {state!r}")
+
+prepared = handoff.prepare_handoff(
+    provider, worker, source_id=source_id, expected_revision=head,
+)
+binding = prepared["binding"]
+packet = prepared["packet"]
+print(json.dumps({"binding": binding, "packet": packet}, indent=2))
+```
+
+Only after `prepare_handoff` returns should the supervisor dispatch that exact
+packet with the existing in-app tool, using the packet's fixed model and
+reasoning assignment. Do not call `worker.run()` or launch an inference command.
+Retain the actual task/invocation ID returned by the app. If dispatch outcome is
+uncertain, recover that same invocation from app history; do not dispatch again
+or guess at a result. A repeated prepare for a still-valid pending handoff
+returns the same reservation. A stale or refused reservation requires operator
+inspection; it is not cleared or silently replaced.
+
+Build the role result from the authentic single-role response. Keep the original
+JSON bytes as received; the required root object is `{"role_results": [...]}`
+with exactly one record for the reserved `role_id`. The record's `status` must
+be terminal (`complete`, `failed`, `blocked`, or `incomplete`), `outputs` must
+map output names to strings, and `evidence`, `contract_issues`, and `notes` must
+use the fields and types shown below. For a goal-gate role, preserve its actual
+structured review with `verdict`, nonblank `reason`, and nonempty `evidence`.
+The example variables below must come from the real in-app response and receipt;
+do not use placeholder values as evidence.
+
+```python
+# Supply these from the actual app response. Preserve its original bytes;
+# do not parse and re-serialize the child's JSON before hashing/importing it.
+actual_invocation_id = actual_task_id_returned_by_app
+original_result_bytes = actual_role_result_bytes
+decoded = json.loads(original_result_bytes)
+records = decoded.get("role_results") if isinstance(decoded, dict) else None
+if not isinstance(records, list) or len(records) != 1:
+    raise RuntimeError("expected exactly one authentic role result; stop")
+role_record = records[0]
+if role_record.get("role_id") != binding["role_id"]:
+    raise RuntimeError("result role does not match reservation; stop")
+if not isinstance(role_record.get("outputs", {}), dict) or any(
+    not isinstance(name, str) or not isinstance(value, str)
+    for name, value in role_record.get("outputs", {}).items()
+):
+    raise RuntimeError("role outputs must map names to strings; stop")
+# For packet["goal_gate"] == True, the original result must also contain its
+# authentic structured goal_review; do not invent one to make acceptance pass.
+assignment = binding["role_assignment"]
+envelope = {
+    "binding": binding,
+    "host_receipt": {
+        "invocation_id": actual_invocation_id,
+        "transport": "supervised_in_app",
+        "checkout": binding["checkout"],
+        "revision": binding["revision"],
+        "model": assignment["model"],
+        "reasoning": assignment["reasoning"],
+    },
+    "result_sha256": hashlib.sha256(original_result_bytes).hexdigest(),
+}
+receipt = handoff.ingest_handoff(
+    provider, worker, envelope=envelope, result_bytes=original_result_bytes,
+)
+print(json.dumps(receipt, indent=2))
+```
+
+If the process stops after reservation or dispatch, recover the same pending
+packet and task; stop for human reconciliation when the invocation or its result
+cannot be established. Replaying the exact accepted binding, host receipt, and
+result bytes returns the prior acknowledgement without another queue event; a
+different owner or conflicting replay is refused. `receipt["status"] ==
+"accepted"` means the attempted role result was imported, not that the goal
+passed. A failed or malformed goal review can be recorded and leave the item
+blocked. Maintained `done` still requires every required role output and a
+structured goal-review pass. There is one unresolved handoff across the store:
+claim and prepare one role, import it, then explicitly claim the next role if
+the item returns to ready. This opt-in adapter does not provide unattended
+execution, automatic recovery/redispatch, or standalone startup qualification.
+
 For a Codex-backed starting point, copy `config/role-commands.codex.example.json` instead. That map routes default
 template roles to `./atlas-agent-role-codex`, which prepares a role-specific prompt and result-file contract but fails
 closed unless the command is changed to include `--execute`. This makes the Codex invocation boundary explicit before

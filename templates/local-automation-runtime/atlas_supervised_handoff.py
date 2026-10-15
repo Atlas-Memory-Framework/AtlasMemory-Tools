@@ -1,7 +1,7 @@
-"""Pure contract and classification helpers for supervised local role handoffs.
+"""Contract, persistence, and replay helpers for supervised local role handoffs.
 
-Persistence, artifact staging, checkout observation, and host dispatch belong to
-an explicit supervisory wrapper. These functions only validate supplied data.
+The supervisor performs host dispatch explicitly in the app. This module
+validates and persists role reservations/results without launching inference.
 """
 
 from __future__ import annotations
@@ -11,10 +11,15 @@ import json
 import re
 import uuid
 import copy
+import pathlib
+import shutil
+import subprocess
+import time
 from dataclasses import asdict, is_dataclass
 from typing import Any
 
 import atlas_local_sizing
+import atlas_work_items
 import atlas_workflows
 
 
@@ -144,6 +149,7 @@ def prepare_role_handoff(
     generation: int,
     handoff_id: str,
     prior_run_snapshot_hash: str,
+    packet_override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build one deterministic eligible packet and its immutable identity binding.
 
@@ -189,9 +195,17 @@ def prepare_role_handoff(
     qualification, hashes = _context_sizing(context, template_value)
     role = _eligible_role(template_value, run_value)
     packets = atlas_workflows.role_task_packets(template_value, run_value, work_item_context=context)
-    packet = next((value for value in packets if value.get("role_id") == role.id), None)
-    if not isinstance(packet, dict):
+    generated_packet = next((value for value in packets if value.get("role_id") == role.id), None)
+    if not isinstance(generated_packet, dict):
         raise HandoffRefusal("packet", "selected role packet is unavailable")
+    packet = packet_override if packet_override is not None else generated_packet
+    if not isinstance(packet, dict) or packet.get("role_id") != role.id:
+        raise HandoffRefusal("packet", "selected packet does not match eligible role")
+    if packet_override is not None:
+        base = {key: value for key, value in generated_packet.items() if key != "agent_definition"}
+        override_base = {key: value for key, value in packet.items() if key != "agent_definition"}
+        if override_base != base:
+            raise HandoffRefusal("packet", "selected packet differs from the maintained workflow packet")
     assignment = qualification.get("assignments", {}).get(role.id)
     try:
         fixed_assignment = atlas_local_sizing.assignment_for_task(packet)
@@ -359,3 +373,351 @@ def classify_role_result_import(
     return {"status": "accepted", "handoff_id": handoff_id,
             "binding": envelope["binding"], "host_receipt": receipt,
             "result_sha256": digest, "role_result": result}
+
+
+def _item(payload: dict[str, Any], source_id: str) -> dict[str, Any]:
+    matches = [value for value in payload.get("work_items", [])
+               if isinstance(value, dict) and atlas_work_items.item_id(value) == source_id]
+    if len(matches) != 1:
+        raise HandoffRefusal("item", "work item is missing or ambiguous")
+    return matches[0]
+
+
+def _observe(operation: Any, expected_revision: str) -> tuple[str, str]:
+    configured = getattr(operation, "execution_repo", None)
+    if not isinstance(configured, str) or not configured.strip():
+        raise HandoffRefusal("checkout", "an explicit configured execution checkout is required")
+    checkout = pathlib.Path(configured.strip()).expanduser().resolve()
+    if not checkout.is_dir() or checkout.as_uri().startswith("file://") is False:
+        raise HandoffRefusal("checkout", "configured execution checkout is unavailable")
+    def git(*args: str) -> str:
+        try:
+            result = subprocess.run(["git", "--no-optional-locks", "-C", str(checkout), *args],
+                capture_output=True, text=True, timeout=5, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise HandoffRefusal("checkout", "bounded local Git identity read failed") from exc
+        if result.returncode != 0:
+            raise HandoffRefusal("checkout", "configured path is not a readable Git checkout")
+        return result.stdout.strip()
+    root = pathlib.Path(git("rev-parse", "--show-toplevel")).resolve()
+    revision = git("rev-parse", "--verify", "HEAD")
+    if root != checkout or not _HEX_REVISION.fullmatch(revision) or revision != expected_revision:
+        raise HandoffRefusal("revision", "checkout root or full HEAD differs from the requested baseline")
+    return str(root), revision
+
+
+def _require_worker(provider: Any, worker: Any) -> str:
+    owner = _nonblank(getattr(provider, "claimed_by", None), "stable supervisor ID")
+    if getattr(worker, "command", None) is not None:
+        raise HandoffRefusal("worker", "supervised handoff requires worker.command=None")
+    if not isinstance(getattr(worker, "jobs_dir", None), pathlib.Path) or worker.templates_dir is None:
+        raise HandoffRefusal("worker", "worker jobs and template roots are required")
+    return owner
+
+
+def _state(item: dict[str, Any]) -> dict[str, Any]:
+    value = item.get("supervised_handoff_v1")
+    return copy.deepcopy(value) if isinstance(value, dict) else {"last_generation": 0, "accepted": {}}
+
+
+def _source_hash(item: dict[str, Any]) -> str:
+    value = copy.deepcopy(item)
+    value.pop("supervised_handoff_v1", None)
+    return sha256_json(value)
+
+
+def _artifact_hashes(paths: dict[str, str]) -> dict[str, str]:
+    result = {}
+    for key, value in paths.items():
+        path = pathlib.Path(value)
+        result[key] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return result
+
+
+def _assert_global_pending(payload: dict[str, Any], *, source_id: str,
+                           expected_pending: dict[str, Any] | None = None) -> None:
+    """Enforce the serial protocol, allowing only this exact reservation."""
+    for candidate in payload.get("work_items", []):
+        if not isinstance(candidate, dict):
+            continue
+        pending = _state(candidate).get("pending")
+        if pending is None:
+            continue
+        if (atlas_work_items.item_id(candidate) == source_id and expected_pending is not None
+                and sha256_json(pending) == sha256_json(expected_pending)):
+            continue
+        raise HandoffRefusal("pending", "another unresolved handoff violates the store-wide serial reservation")
+
+
+def _verified_prior_run(item: dict[str, Any], jobs_root: pathlib.Path) -> tuple[str, str | None]:
+    runs = item.get("workflow_runs") if isinstance(item.get("workflow_runs"), list) else []
+    if not runs:
+        return hashlib.sha256(b"").hexdigest(), None
+    latest = runs[-1]
+    artifacts = latest.get("artifacts") if isinstance(latest, dict) and isinstance(latest.get("artifacts"), dict) else {}
+    run_path_value = artifacts.get("team_run_path")
+    if not isinstance(run_path_value, str):
+        raise HandoffRefusal("run_owner", "existing workflow run has no adapter-owned artifact reference")
+    run_path = pathlib.Path(run_path_value).resolve()
+    try:
+        run_path.relative_to(jobs_root.resolve())
+    except ValueError as exc:
+        raise HandoffRefusal("run_owner", "existing workflow run is outside the configured jobs root") from exc
+    actual = hashlib.sha256(run_path.read_bytes()).hexdigest()
+    state = _state(item)
+    for record in state.get("accepted", {}).values():
+        acknowledgement = record.get("acknowledgement", {}) if isinstance(record, dict) else {}
+        if (acknowledgement.get("artifacts", {}).get("team_run_path") == str(run_path)
+                and acknowledgement.get("artifact_hashes", {}).get("team_run_path") == actual):
+            return actual, str(run_path)
+    raise HandoffRefusal("run_owner", "existing workflow run is not a verified adapter-owned generation")
+
+
+def _validate_pending_return(provider: Any, worker: Any, item: dict[str, Any], pending: dict[str, Any],
+                             *, owner: str, expected_revision: str) -> dict[str, Any]:
+    """Revalidate a durable reservation before returning it to a supervisor."""
+    binding = _validate_binding(pending.get("binding"))
+    if binding["supervisor_id"] != owner or binding["work_item_id"] != atlas_work_items.item_id(item):
+        raise HandoffRefusal("claim_owner", "pending handoff belongs to a different supervisor or work item")
+    claim = item.get("claim")
+    if (atlas_work_items.item_state(item) != "running" or not isinstance(claim, dict)
+            or claim.get("claimed_by") != owner
+            or sha256_json(claim) != binding["claim_fingerprint"]):
+        raise HandoffRefusal("claim_owner", "pending handoff no longer has its exact active claim")
+    if _source_hash(item) != pending.get("source_item_hash"):
+        raise HandoffRefusal("stale", "work item context changed after handoff preparation")
+    state_without_pending = _state(item)
+    state_without_pending.pop("pending", None)
+    if sha256_json(state_without_pending) != pending.get("prior_state_hash"):
+        raise HandoffRefusal("stale", "supervised handoff receipt state changed after preparation")
+    operation = provider.project(item)
+    checkout, revision = _observe(operation, expected_revision)
+    if checkout != binding["checkout"] or revision != binding["revision"]:
+        raise HandoffRefusal("revision", "pending handoff checkout or HEAD differs from its binding")
+    if _artifact_hashes(pending.get("artifacts", {})) != pending.get("artifact_hashes"):
+        raise HandoffRefusal("artifact", "reserved workflow artifact bytes changed")
+    evidence = pending.get("workflow_evidence")
+    if not isinstance(evidence, dict):
+        raise HandoffRefusal("artifact", "reserved workflow evidence is malformed")
+    templates = atlas_workflows.load_team_templates(worker.templates_dir)
+    template = next((candidate for candidate in templates if candidate.id == binding["template_id"]), None)
+    if template is None:
+        raise HandoffRefusal("contract", "reserved workflow template is unavailable")
+    context = operation.work_item_context
+    _, hashes = _context_sizing(context, template)
+    if hashes["context_hash"] != binding["context_hash"] or hashes["contract_hash"] != binding["contract_hash"]:
+        raise HandoffRefusal("contract", "current workflow context or contract differs from the reservation")
+    run_path = pathlib.Path(pending["artifacts"]["team_run_path"])
+    run = atlas_workflows.load_team_run(run_path)
+    if run.id != binding["run_id"] or run.work_item_id != binding["work_item_id"] or run.template_id != binding["template_id"]:
+        raise HandoffRefusal("run_identity", "reserved workflow run identity changed")
+    prior_hash, _ = _verified_prior_run(item, worker.jobs_dir)
+    if prior_hash != binding["prior_run_snapshot_hash"]:
+        raise HandoffRefusal("run_identity", "prior workflow generation changed after reservation")
+    packet_doc = json.loads(pathlib.Path(pending["artifacts"]["team_role_tasks_path"]).read_text(encoding="utf-8"))
+    tasks = packet_doc.get("tasks") if isinstance(packet_doc, dict) else None
+    packet = next((value for value in tasks or [] if isinstance(value, dict) and value.get("role_id") == binding["role_id"]), None)
+    if packet != pending.get("packet") or sha256_json(packet) != binding["packet_hash"]:
+        raise HandoffRefusal("packet", "reserved role packet identity changed")
+    current_packets = atlas_workflows.role_task_packets(template, run,
+        registry=worker.load_agent_registry(), agent_root=worker.agent_root,
+        work_item_context=context)
+    current_packet = next((value for value in current_packets if value.get("role_id") == binding["role_id"]), None)
+    if current_packet != packet:
+        raise HandoffRefusal("packet", "current template or registry packet differs from the reservation")
+    recomputed = prepare_role_handoff(item=item, claim=claim, supervisor_id=owner,
+        context=context, template=template, run=run, checkout=checkout, revision=revision,
+        generation=binding["generation"], handoff_id=binding["handoff_id"],
+        prior_run_snapshot_hash=prior_hash, packet_override=current_packet)
+    if recomputed["binding"] != pending["binding"] or recomputed["packet"] != packet:
+        raise HandoffRefusal("binding", "current workflow state no longer matches the reserved binding")
+    return {"status": "prepared", "binding": copy.deepcopy(pending["binding"]),
+            "packet": copy.deepcopy(packet), "artifacts": copy.deepcopy(pending["artifacts"])}
+
+
+def prepare_handoff(provider: Any, worker: Any, *, source_id: str, expected_revision: str) -> dict[str, Any]:
+    """Persist one owned role reservation before the supervisor dispatches it."""
+    owner = _require_worker(provider, worker)
+    payload = provider.store.load()
+    item = _item(payload, source_id)
+    state = _state(item)
+    captured_state_hash = sha256_json(state)
+    pending = copy.deepcopy(state.get("pending"))
+    if pending is not None:
+        _assert_global_pending(payload, source_id=source_id, expected_pending=pending)
+        return _validate_pending_return(provider, worker, item, pending, owner=owner,
+                                        expected_revision=expected_revision)
+    _assert_global_pending(payload, source_id=source_id)
+    claim = item.get("claim")
+    if atlas_work_items.item_state(item) != "running" or not isinstance(claim, dict) or claim.get("claimed_by") != owner:
+        raise HandoffRefusal("claim_owner", "item must have an active claim owned by this supervisor")
+    operation = provider.project(item, {atlas_work_items.item_id(v): v for v in payload["work_items"]})
+    checkout, revision = _observe(operation, expected_revision)
+    prior_hash, prior_path = _verified_prior_run(item, worker.jobs_dir)
+    state = _state(item)
+    generation = int(state.get("last_generation", 0)) + 1
+    handoff_id = str(uuid.uuid4())
+    gen = sha256_json({"id": source_id, "generation": generation, "nonce": handoff_id})
+    job_dir = worker.jobs_dir.resolve() / ("supervised-" + gen[:32])
+    job_dir.mkdir(parents=True, exist_ok=False)
+    private_store_path = job_dir / "queue.json"
+    private_store_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+    try:
+        evidence = worker.write_workflow_artifacts(operation, job_dir, gen[:16], private_store_path)
+        if evidence.get("workflow_error") or not evidence.get("team_run_path"):
+            raise HandoffRefusal("workflow", evidence.get("workflow_error", "workflow artifacts unavailable"))
+        template = next(t for t in atlas_workflows.load_team_templates(worker.templates_dir) if t.id == evidence["team_template"])
+        run = atlas_workflows.load_team_run(evidence["team_run_path"])
+        packet_document = json.loads(pathlib.Path(evidence["team_role_tasks_path"]).read_text())
+        packet_list = packet_document.get("tasks", []) if isinstance(packet_document, dict) else []
+        eligible_role = _eligible_role(template, run)
+        packet = next((p for p in packet_list if isinstance(p, dict)
+                       and p.get("role_id") == eligible_role.id), None)
+        if packet is None:
+            raise HandoffRefusal("packet", "maintained eligible role packet is unavailable")
+        prepared = prepare_role_handoff(item=item, claim=claim, supervisor_id=owner,
+            context=operation.work_item_context, template=template, run=run, checkout=checkout,
+            revision=revision, generation=generation, handoff_id=handoff_id,
+            prior_run_snapshot_hash=prior_hash, packet_override=packet)
+        paths = {key: evidence[key] for key in ("team_run_path", "team_rollup_path", "team_role_tasks_path")}
+        hashes = _artifact_hashes(paths)
+        state.update(last_generation=generation)
+        pending_record = {**prepared, "state": "pending", "artifacts": paths, "artifact_hashes": hashes,
+            "workflow_evidence": evidence, "source_item_hash": _source_hash(item),
+            "prior_state_hash": sha256_json(state)}
+        state["pending"] = pending_record
+    finally:
+        private_store_path.unlink(missing_ok=True)
+        private_store_path.with_suffix(private_store_path.suffix + ".lock").unlink(missing_ok=True)
+    with provider.store.lock():
+        latest = provider.store.load()
+        current = _item(latest, source_id)
+        current_state = _state(current)
+        if current_state.get("pending"):
+            found = current_state["pending"]
+            _assert_global_pending(latest, source_id=source_id, expected_pending=found)
+            return _validate_pending_return(provider, worker, current, found, owner=owner,
+                                            expected_revision=expected_revision)
+        _assert_global_pending(latest, source_id=source_id)
+        if (_source_hash(current) != pending_record["source_item_hash"]
+                or sha256_json(_state(current)) != captured_state_hash):
+            raise HandoffRefusal("stale", "work item changed while staging the reservation")
+        staged_current = copy.deepcopy(current)
+        staged_current["supervised_handoff_v1"] = state
+        _validate_pending_return(provider, worker, staged_current, pending_record, owner=owner,
+                                 expected_revision=expected_revision)
+        current["supervised_handoff_v1"] = state
+        provider.store.save(latest)
+    return {"status": "prepared", "binding": prepared["binding"], "packet": prepared["packet"], "artifacts": paths}
+
+
+def ingest_handoff(provider: Any, worker: Any, *, envelope: dict[str, Any], result_bytes: bytes) -> dict[str, Any]:
+    """Apply a single bound role result to private copies, then publish once."""
+    owner = _require_worker(provider, worker)
+    if not isinstance(envelope, dict) or not isinstance(envelope.get("binding"), dict):
+        raise HandoffRefusal("envelope", "import envelope must contain a binding")
+    binding = _validate_binding(envelope["binding"])
+    if owner != binding["supervisor_id"]:
+        raise HandoffRefusal("claim_owner", "accepted replay must be presented by the original supervisor")
+    source_id = binding["work_item_id"]
+    payload = provider.store.load()
+    item = _item(payload, source_id)
+    state = _state(item)
+    accepted = state.get("accepted", {})
+    # Duplicate detection deliberately precedes checkout observation and staging.
+    if binding["handoff_id"] in accepted:
+        duplicate = classify_role_result_import(envelope=envelope, result_bytes=result_bytes,
+            expected_binding=accepted[binding["handoff_id"]].get("binding"), expected_packet={},
+            accepted_receipts=accepted)
+        return duplicate
+    pending = copy.deepcopy(state.get("pending"))
+    if not isinstance(pending, dict) or pending.get("binding") != envelope["binding"]:
+        raise HandoffRefusal("pending", "exact handoff is not pending")
+    _assert_global_pending(payload, source_id=source_id, expected_pending=pending)
+    state_without_pending = copy.deepcopy(state)
+    state_without_pending.pop("pending", None)
+    if sha256_json(state_without_pending) != pending.get("prior_state_hash"):
+        raise HandoffRefusal("stale", "supervised handoff receipt state changed after preparation")
+    _validate_pending_return(provider, worker, item, pending, owner=owner,
+                             expected_revision=binding["revision"])
+    operation = provider.project(item)
+    packet = pending["packet"]
+    classified = classify_role_result_import(envelope=envelope, result_bytes=result_bytes,
+        expected_binding=pending["binding"], expected_packet=packet, accepted_receipts=accepted)
+    generation = pathlib.Path(worker.jobs_dir).resolve() / ("supervised-import-" + uuid.uuid4().hex)
+    generation.mkdir(parents=True, exist_ok=False)
+    paths = {}
+    for key, source in pending["artifacts"].items():
+        dest = generation / pathlib.Path(source).name
+        shutil.copyfile(source, dest)
+        paths[key] = str(dest)
+    raw_path = generation / "original-role-results.json"
+    raw_path.write_bytes(result_bytes)
+    evidence = dict(pending["workflow_evidence"])
+    evidence.update(paths)
+    evidence["team_run_path"] = paths["team_run_path"]
+    evidence["team_rollup_path"] = paths["team_rollup_path"]
+    evidence["team_role_tasks_path"] = paths["team_role_tasks_path"]
+    updated = worker.apply_workflow_role_results(evidence, raw_path)
+    run_status = updated.get("team_run_status")
+    if updated.get("workflow_result_error") or run_status == "blocked":
+        status = "blocked"
+    elif run_status == "complete" and updated.get("goal_acceptance", {}).get("verdict") == "pass":
+        status = "done"
+    elif run_status == "running":
+        status = "ready"
+    else:
+        status = "blocked"
+    result = atlas_work_items.OperationResult(status=status, returncode=0 if status in {"ready", "done"} else 1,
+        summary=f"Supervised in-app role {binding['role_id']} imported as {classified['role_result']['status']}.",
+        evidence={**updated, "supervised_handoff": {"binding": binding, "host_receipt": envelope["host_receipt"],
+            "result_sha256": classified["result_sha256"], "original_result_path": str(raw_path)}})
+    private_path = generation / "private-queue.json"
+    private_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+    private_provider = atlas_work_items.AtlasWorkItemOperationProvider(atlas_work_items.AtlasWorkItemStore(private_path), claimed_by=owner)
+    private_provider.record_result(operation, result)
+    staged = _item(private_provider.store.load(), source_id)
+    staged_state = _state(item)
+    published_hashes = _artifact_hashes(paths)
+    published_result_hash = hashlib.sha256(raw_path.read_bytes()).hexdigest()
+    if published_result_hash != classified["result_sha256"]:
+        raise HandoffRefusal("result_hash", "preserved original result bytes changed during staging")
+    acknowledgement = {"status": "accepted", "handoff_id": binding["handoff_id"], "work_item_id": source_id,
+        "result_sha256": classified["result_sha256"], "item_status": status, "artifacts": paths,
+        "artifact_hashes": published_hashes, "original_result_path": str(raw_path),
+        "original_result_sha256": published_result_hash}
+    staged_state.setdefault("accepted", {})[binding["handoff_id"]] = {"binding": envelope["binding"],
+        "host_receipt": envelope["host_receipt"], "result_sha256": classified["result_sha256"],
+        "acknowledgement": acknowledgement, "generation": binding["generation"]}
+    staged_state["last_generation"] = max(int(staged_state.get("last_generation", 0)), binding["generation"])
+    staged_state.pop("pending", None)
+    staged["supervised_handoff_v1"] = staged_state
+    private_path.unlink(missing_ok=True)
+    private_path.with_suffix(private_path.suffix + ".lock").unlink(missing_ok=True)
+    with provider.store.lock():
+        latest = provider.store.load()
+        current = _item(latest, source_id)
+        live = _state(current)
+        dupe = live.get("accepted", {}).get(binding["handoff_id"])
+        if dupe is not None:
+            if owner != binding["supervisor_id"]:
+                raise HandoffRefusal("claim_owner", "accepted replay must be presented by the original supervisor")
+            return classify_role_result_import(envelope=envelope, result_bytes=result_bytes,
+                expected_binding=dupe.get("binding"), expected_packet={},
+                accepted_receipts={binding["handoff_id"]: dupe})
+        _assert_global_pending(latest, source_id=source_id, expected_pending=pending)
+        live_pending = live.get("pending")
+        if not isinstance(live_pending, dict) or sha256_json(live_pending) != sha256_json(pending):
+            raise HandoffRefusal("stale", "queue changed before result publication")
+        _validate_pending_return(provider, worker, current, live_pending, owner=owner,
+                                 expected_revision=binding["revision"])
+        if _artifact_hashes(paths) != published_hashes:
+            raise HandoffRefusal("artifact", "newly staged publication artifacts changed before queue commit")
+        current_result_bytes = raw_path.read_bytes()
+        if (hashlib.sha256(current_result_bytes).hexdigest() != published_result_hash
+                or current_result_bytes != result_bytes):
+            raise HandoffRefusal("result_hash", "preserved original result bytes changed before queue commit")
+        index = next(i for i, value in enumerate(latest["work_items"]) if atlas_work_items.item_id(value) == source_id)
+        latest["work_items"][index] = staged
+        provider.store.save(latest)
+    return acknowledgement
