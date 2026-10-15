@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import json
+import shlex
 import shutil
 import sys
 import tempfile
@@ -656,6 +657,110 @@ class AtlasRoleRunnerTests(unittest.TestCase):
         self.assertEqual(raw_result, impostor_result)
         self.assertEqual(task_payload[0]["status"], "failed")
         self.assertNotEqual(task_payload[1]["status"], "complete")
+
+    def test_contracted_task_rejects_custom_command_mapping_before_invocation(self) -> None:
+        if not shutil.which("python3"):
+            self.skipTest("python3 command unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tasks = root / "tasks.json"
+            results = root / "results.json"
+            config = root / "commands.json"
+            marker = root / "invoked.txt"
+            role = {
+                "role_id": "semantic-review",
+                "status": "pending",
+                "goal_gate": True,
+                "consumes": [],
+                "must_produce": ["alignment"],
+                "missing_outputs": ["alignment"],
+                "work_item_context": {
+                    "local_execution_v1": {
+                        "policy_id": "local-luna-unit-v1",
+                        "role_purposes": {"semantic-review": "goal-review"},
+                        "changed_interfaces": [],
+                        "unresolved_questions": [],
+                        "complexity_flags": [],
+                    }
+                },
+            }
+            tasks.write_text(json.dumps({"tasks": [role]}), encoding="utf-8")
+            command_code = f"open({str(marker)!r},'w').write('invoked')"
+            config.write_text(json.dumps({"roles": {
+                "semantic-review": ["python3", "-c", command_code],
+            }}), encoding="utf-8")
+
+            rc = self.runner.main([
+                "--tasks", str(tasks), "--results", str(results), "--command-config", str(config),
+                "--results-dir", str(root / "run"),
+            ])
+            saved = json.loads(results.read_text(encoding="utf-8"))
+            task_payload = json.loads(tasks.read_text(encoding="utf-8"))["tasks"]
+
+        self.assertEqual(rc, 3)
+        self.assertFalse(marker.exists())
+        self.assertEqual(saved[0]["role_id"], "semantic-review")
+        self.assertEqual(saved[0]["status"], "blocked")
+        self.assertIn("must map directly", saved[0]["notes"])
+        self.assertEqual(task_payload[0]["status"], "blocked")
+
+    def test_contracted_mapping_rejects_canonical_wrapper_with_legacy_task_substitution(self) -> None:
+        if not shutil.which("python3"):
+            self.skipTest("python3 command unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tasks = root / "tasks.json"
+            results = root / "results.json"
+            config = root / "commands.json"
+            marker = root / "invoked.txt"
+            legacy_task = root / "legacy-task.json"
+            legacy_result = root / "legacy-result.json"
+            legacy_task.write_text(json.dumps({
+                "role_id": "legacy-role",
+                "must_produce": [],
+                "acceptance_criteria": [],
+            }), encoding="utf-8")
+            tasks.write_text(json.dumps({"tasks": [{
+                "role_id": "semantic-review",
+                "status": "pending",
+                "goal_gate": True,
+                "consumes": [],
+                "must_produce": ["alignment"],
+                "missing_outputs": ["alignment"],
+                "work_item_context": {
+                    "local_execution_v1": {
+                        "policy_id": "local-luna-unit-v1",
+                        "role_purposes": {"semantic-review": "goal-review"},
+                        "changed_interfaces": [],
+                        "unresolved_questions": [],
+                        "complexity_flags": [],
+                    }
+                },
+            }]}), encoding="utf-8")
+            marker_code = f"open({str(marker)!r},'w').write('invoked')"
+            command = [
+                "./atlas-agent-role-codex",
+                "--task", str(legacy_task),
+                "--result", str(legacy_result),
+                "--execute", "--allow-execute", "--timeout-seconds", "0",
+                "--codex-command", f"python3 -c {shlex.quote(marker_code)}",
+            ]
+            config.write_text(json.dumps({"roles": {"semantic-review": command}}), encoding="utf-8")
+
+            rc = self.runner.main([
+                "--tasks", str(tasks), "--results", str(results), "--command-config", str(config),
+                "--results-dir", str(root / "run"),
+            ])
+            saved = json.loads(results.read_text(encoding="utf-8"))
+            task_payload = json.loads(tasks.read_text(encoding="utf-8"))["tasks"]
+
+        self.assertEqual(rc, 3)
+        self.assertFalse(marker.exists())
+        self.assertFalse(legacy_result.exists())
+        self.assertEqual(saved[0]["role_id"], "semantic-review")
+        self.assertEqual(saved[0]["status"], "blocked")
+        self.assertIn("must map directly", saved[0]["notes"])
+        self.assertEqual(task_payload[0]["status"], "blocked")
 
 
 if __name__ == "__main__":

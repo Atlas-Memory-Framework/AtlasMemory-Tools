@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 
@@ -46,6 +47,26 @@ class AtlasRoleCodexTests(unittest.TestCase):
             "acceptance_criteria": ["Find concrete defects."],
         }
 
+    def contracted_task(self, role_id: str = "implementation", *, goal_gate: bool = False) -> dict:
+        purpose = "goal-review" if goal_gate else "implementation"
+        task = self.role_task() | {
+            "role_id": role_id,
+            "goal_gate": goal_gate,
+            "work_item_context": {
+                "acceptance_criteria": ["The requested bounded behavior works correctly."]
+                if not goal_gate else [],
+                "write_scope": ["src/feature.py"] if not goal_gate else [],
+                "local_execution_v1": {
+                    "policy_id": "local-luna-unit-v1",
+                    "role_purposes": {role_id: purpose},
+                    "changed_interfaces": [],
+                    "unresolved_questions": [],
+                    "complexity_flags": [],
+                },
+            },
+        }
+        return task
+
     def test_build_prompt_names_role_outputs_and_result_file(self) -> None:
         prompt = self.role_codex.build_prompt(self.role_task(), "/tmp/result.json")
 
@@ -64,6 +85,102 @@ class AtlasRoleCodexTests(unittest.TestCase):
         self.assertIn('"evidence": ["Concrete evidence supporting the verdict"]', prompt)
         self.assertIn("Passing tests alone does not", prompt)
         self.assertIn("separate from `outputs`", prompt)
+
+    def test_contracted_prepare_writes_fixed_model_and_explicit_argv_preview(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            root = Path(tmp)
+            task_path = root / "task.json"
+            result_path = root / "result.json"
+            task_path.write_text(json.dumps(self.contracted_task()), encoding="utf-8")
+
+            rc = self.role_codex.main(["--task", str(task_path), "--result", str(result_path)])
+            report = json.loads(result_path.with_suffix(".invocation.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(rc, 2)
+        self.assertEqual(report["status"], "prepared")
+        self.assertFalse(report["policy"]["provider_billing_qualified"])
+        self.assertEqual(report["assignment"]["model"], "gpt-6-luna")
+        self.assertEqual(report["assignment"]["reasoning"], "medium")
+        self.assertEqual(report["argv"], [
+            "codex", "exec", "--ignore-user-config", "--sandbox", "workspace-write",
+            "--ephemeral", "--skip-git-repo-check", "--model", "gpt-6-luna",
+            "-c", 'model_reasoning_effort="medium"', "-",
+        ])
+
+    def test_contracted_goal_review_uses_fixed_reasoning_route(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            root = Path(tmp)
+            task_path = root / "task.json"
+            result_path = root / "result.json"
+            task_path.write_text(
+                json.dumps(self.contracted_task("semantic-alignment", goal_gate=True)),
+                encoding="utf-8",
+            )
+            self.role_codex.main(["--task", str(task_path), "--result", str(result_path)])
+            report = json.loads(result_path.with_suffix(".invocation.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(report["assignment"]["model"], "gpt-6.1-sol")
+        self.assertEqual(report["assignment"]["reasoning"], "high")
+
+    def test_contracted_role_rejects_model_profile_provider_and_raw_command_overrides(self) -> None:
+        cases = [
+            ({"AGENT_CODEX_WORKFLOW_ROLE_MODEL": "unapproved-model"}, []),
+            ({"AGENT_CODEX_WORKFLOW_ROLE_PROFILE": "unapproved-profile"}, []),
+            ({"OPENAI_BASE_URL": "https://example.invalid"}, []),
+            ({}, ["--profile-kind", "workflow-role"]),
+            ({}, ["--codex-command", "python3 -c pass"]),
+            ({}, ["--model", "unapproved-model"]),
+        ]
+        for env, extra_args in cases:
+            with self.subTest(env=list(env), args=extra_args), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                task_path = root / "task.json"
+                result_path = root / "result.json"
+                task_path.write_text(json.dumps(self.contracted_task()), encoding="utf-8")
+                with patch.dict(os.environ, env, clear=True):
+                    rc = self.role_codex.main([
+                        "--task", str(task_path), "--result", str(result_path), *extra_args,
+                    ])
+                payload = json.loads(result_path.read_text(encoding="utf-8"))
+                report = json.loads(result_path.with_suffix(".invocation.json").read_text(encoding="utf-8"))
+
+                self.assertEqual(rc, 2)
+                self.assertEqual(report["status"], "blocked")
+                self.assertTrue(report["rejected_overrides"])
+                self.assertNotIn("unapproved-model", result_path.read_text(encoding="utf-8"))
+                self.assertEqual(payload["status"], "failed")
+
+    def test_contracted_execute_fails_unqualified_without_subprocess(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            root = Path(tmp)
+            task_path = root / "task.json"
+            result_path = root / "result.json"
+            task_path.write_text(json.dumps(self.contracted_task()), encoding="utf-8")
+            with patch.object(self.role_codex.subprocess, "run") as run_mock:
+                rc = self.role_codex.main([
+                    "--task", str(task_path), "--result", str(result_path), "--execute", "--allow-execute",
+                ])
+            payload = json.loads(result_path.read_text(encoding="utf-8"))
+            report = json.loads(result_path.with_suffix(".invocation.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(rc, 2)
+        self.assertEqual(payload["notes"], "standalone provider/billing/startup not qualified")
+        self.assertEqual(report["reason"], "standalone provider/billing/startup not qualified")
+        run_mock.assert_not_called()
+
+    def test_contracted_helper_rejects_extra_route_fields_without_fallback(self) -> None:
+        task = self.contracted_task()
+        task["work_item_context"]["local_execution_v1"]["model"] = "gpt-6.1-sol"
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True):
+            root = Path(tmp)
+            task_path = root / "task.json"
+            result_path = root / "result.json"
+            task_path.write_text(json.dumps(task), encoding="utf-8")
+            rc = self.role_codex.main(["--task", str(task_path), "--result", str(result_path)])
+            report = json.loads(result_path.with_suffix(".invocation.json").read_text(encoding="utf-8"))
+        self.assertEqual(rc, 2)
+        self.assertEqual(report["status"], "blocked")
+        self.assertNotIn("argv", report)
 
     def test_prepare_mode_writes_failed_result_and_prompt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

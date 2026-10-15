@@ -114,14 +114,21 @@ def output_json_stub(outputs: list[str]) -> str:
     return ",\n".join(f'    "{name}": ""' for name in outputs)
 
 
-def fail_closed_result(task: dict[str, Any], result_path: pathlib.Path, prompt_path: pathlib.Path, notes: str) -> int:
+def fail_closed_result(
+    task: dict[str, Any],
+    result_path: pathlib.Path,
+    prompt_path: pathlib.Path,
+    notes: str,
+    *,
+    evidence: list[str] | None = None,
+) -> int:
     write_json(
         result_path,
         {
             "role_id": str(task.get("role_id") or ""),
             "status": "failed",
             "outputs": {},
-            "evidence": [str(prompt_path)],
+            "evidence": evidence or [str(prompt_path)],
             "notes": notes,
         },
     )
@@ -172,6 +179,103 @@ def execute_allowed(args: argparse.Namespace) -> bool:
     return bool(args.allow_execute or config_bool("ATLAS_ROLE_CODEX_ALLOW_EXECUTE", False))
 
 
+def is_contracted_task(task: dict[str, Any]) -> bool:
+    context = task.get("work_item_context")
+    return isinstance(context, dict) and "local_execution_v1" in context
+
+
+def contracted_assignment(task: dict[str, Any]) -> dict[str, Any]:
+    import atlas_local_sizing
+
+    assignment = atlas_local_sizing.assignment_for_task(task)
+    if not isinstance(assignment, dict):
+        raise ValueError("assignment must be an object")
+    required = {"purpose", "model", "reasoning"}
+    if set(assignment) not in (required, required | {"reason"}) or any(
+        not isinstance(assignment.get(key), str) or not assignment[key].strip()
+        for key in required
+    ):
+        raise ValueError("assignment must contain purpose, model, and reasoning only")
+    if "reason" in assignment and not isinstance(assignment["reason"], str):
+        raise ValueError("assignment reason must be a string")
+    return assignment
+
+
+def contracted_argv(assignment: dict[str, Any]) -> list[str]:
+    return [
+        "codex", "exec", "--ignore-user-config", "--sandbox", "workspace-write",
+        "--ephemeral", "--skip-git-repo-check", "--model", str(assignment["model"]),
+        "-c", f'model_reasoning_effort="{assignment["reasoning"]}"', "-",
+    ]
+
+
+def contracted_override_names(
+    args: argparse.Namespace,
+    argv: list[str] | None,
+    unknown_args: list[str] | None = None,
+) -> list[str]:
+    names: set[str] = set()
+    supplied_args = list(argv or [])
+    if unknown_args:
+        names.add("unrecognized command-line override")
+    if args.codex_command is not None:
+        names.add("--codex-command")
+    if any(arg == "--profile-kind" or arg.startswith("--profile-kind=") for arg in supplied_args):
+        names.add("--profile-kind")
+    config = common.read_config()
+    if os.environ.get("ATLAS_ROLE_CODEX_PROFILE_KIND") or config.get("ATLAS_ROLE_CODEX_PROFILE_KIND"):
+        names.add("ATLAS_ROLE_CODEX_PROFILE_KIND")
+
+    for key in set(os.environ) | set(config):
+        if key.startswith("AGENT_CODEX_") and key.endswith(("_PROFILE", "_MODEL", "_EXTRA_ARGS")):
+            env_value = os.environ.get(key)
+            config_value = config.get(key)
+            if (env_value is not None and str(env_value).strip()) or (
+                config_value is not None and str(config_value).strip()
+            ):
+                names.add(key)
+
+    provider_knobs = {
+        "OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_API_TYPE", "OPENAI_ORGANIZATION",
+        "AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_API_VERSION", "AZURE_OPENAI_AD_TOKEN",
+    }
+    for key in provider_knobs:
+        if key in os.environ or key in config:
+            names.add(key)
+    return sorted(names)
+
+
+def write_invocation_report(
+    result_path: pathlib.Path,
+    *,
+    assignment: dict[str, Any] | None,
+    status: str,
+    reason: str,
+    command_argv: list[str] | None = None,
+    rejected_overrides: list[str] | None = None,
+) -> pathlib.Path:
+    report_path = result_path.with_suffix(".invocation.json")
+    report: dict[str, Any] = {
+        "status": status,
+        "reason": reason,
+        "policy": {"provider_billing_qualified": False},
+    }
+    if assignment is not None:
+        report["assignment"] = assignment
+        report["policy"].update({
+            "binding": "local_execution_v1",
+            "purpose": assignment["purpose"],
+            "model": assignment["model"],
+            "reasoning": assignment["reasoning"],
+        })
+    if command_argv is not None:
+        report["argv"] = command_argv
+    if rejected_overrides:
+        report["rejected_overrides"] = rejected_overrides
+    write_json(report_path, report)
+    return report_path
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", default=os.environ.get("ATLAS_ROLE_TASK_FILE"))
@@ -190,7 +294,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
+    parser = build_parser()
+    args, unknown_args = parser.parse_known_args(argv)
     if not args.task:
         raise SystemExit("--task or ATLAS_ROLE_TASK_FILE is required")
     if not args.result:
@@ -201,8 +307,83 @@ def main(argv: list[str] | None = None) -> int:
     task = read_json(task_path)
     if not isinstance(task, dict):
         raise SystemExit("role task must be a JSON object")
+    contracted = is_contracted_task(task)
+    if unknown_args and not contracted:
+        parser.error("unrecognized arguments: " + " ".join(unknown_args))
+    assignment: dict[str, Any] | None = None
+    invocation_path: pathlib.Path | None = None
+    invocation_argv: list[str] | None = None
+    if contracted:
+        try:
+            assignment = contracted_assignment(task)
+            invocation_argv = contracted_argv(assignment)
+        except (ImportError, ValueError, KeyError, TypeError) as exc:
+            prompt = build_prompt(task, result_path)
+            prompt_path.write_text(prompt, encoding="utf-8")
+            invocation_path = write_invocation_report(
+                result_path,
+                assignment=None,
+                status="blocked",
+                reason="invalid local_execution_v1 assignment",
+            )
+            return fail_closed_result(
+                task,
+                result_path,
+                prompt_path,
+                f"Invalid contracted local_execution_v1 assignment: {exc}",
+                evidence=[str(prompt_path), str(invocation_path)],
+            )
     prompt = build_prompt(task, result_path)
     prompt_path.write_text(prompt, encoding="utf-8")
+    if contracted:
+        assert assignment is not None
+        assert invocation_argv is not None
+        overrides = contracted_override_names(args, raw_argv, unknown_args)
+        if overrides:
+            invocation_path = write_invocation_report(
+                result_path,
+                assignment=assignment,
+                status="blocked",
+                reason="contracted model/provider overrides are not permitted",
+                command_argv=invocation_argv,
+                rejected_overrides=overrides,
+            )
+            return fail_closed_result(
+                task,
+                result_path,
+                prompt_path,
+                "Contracted role rejected model/profile/raw-command or provider override settings.",
+                evidence=[str(prompt_path), str(invocation_path)],
+            )
+        if not args.execute:
+            invocation_path = write_invocation_report(
+                result_path,
+                assignment=assignment,
+                status="prepared",
+                reason="prepare only; provider and billing qualification is false",
+                command_argv=invocation_argv,
+            )
+            return fail_closed_result(
+                task,
+                result_path,
+                prompt_path,
+                "Contracted invocation preview prepared; execution is not enabled.",
+                evidence=[str(prompt_path), str(invocation_path)],
+            )
+        invocation_path = write_invocation_report(
+            result_path,
+            assignment=assignment,
+            status="blocked",
+            reason="standalone provider/billing/startup not qualified",
+            command_argv=invocation_argv,
+        )
+        return fail_closed_result(
+            task,
+            result_path,
+            prompt_path,
+            "standalone provider/billing/startup not qualified",
+            evidence=[str(prompt_path), str(invocation_path)],
+        )
     if not args.execute:
         return fail_closed_result(
             task,

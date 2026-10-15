@@ -301,6 +301,50 @@ lane does not classify task difficulty or choose a cheaper model automatically. 
 model and retain independent evaluation of the original goals. Neither a routing change nor a completed workflow
 qualifies an unattended lane without a representative evaluated canary.
 
+For enforced local sizing and fixed bindings, add this opt-in object to a work item's `metadata`:
+
+```json
+{
+  "local_execution_v1": {
+    "policy_id": "local-luna-unit-v1",
+    "role_purposes": {
+      "implementation": "implementation",
+      "test-runner": "validation",
+      "code-review": "review",
+      "semantic-alignment": "goal-review",
+      "evidence-rollup": "review"
+    },
+    "changed_interfaces": [],
+    "unresolved_questions": [],
+    "complexity_flags": []
+  }
+}
+```
+
+The qualifier derives counts from existing `write_scope` and `acceptance_criteria`; supplied point estimates cannot
+override them. Coding/validation packets require 1–4 exact repository-relative file paths, 1–3 substantive acceptance
+criteria, and at most one named changed interface. Directories, globs, and unknown scope block. The pure path qualifier
+conservatively requires a file extension or `Makefile`, `LICENSE`, or `Dockerfile`; the provider also rejects existing
+directories. More scope requires splitting. Unresolved questions or `security_or_authority`, `migration`,
+`new_dependency_or_service`, or `cross_component_protocol` flags require decomposition before coding. Decomposition-only
+work may inspect oversized input and produce smaller leaves; it cannot relabel an implementation role to evade limits.
+These are conservative pilot bounds, not measured cost-optimal thresholds.
+
+Every selected template role needs an explicit purpose; known implementation, validation, and review roles retain their
+purposes. `implementation` and `validation` bind to `gpt-6-luna` with `medium` reasoning; `decomposition`, `review`, and
+`goal-review` bind to `gpt-6.1-sol` with `high` reasoning. Unknown policies, purposes, model/provider overrides, and incomplete
+role maps fail qualification. The local provider requires an independent goal gate and includes resolved routing in its
+resume fingerprint. Scheduling and state remain in the local JSON store.
+
+Contracted work must pass through the canonical role runner and Codex wrapper. Raw worker commands and custom role
+executables cannot bypass the binding. The outer runner accepts only the generated command-config and bounded role-count
+arguments; contracted role maps contain only the canonical wrapper executable, with no packet-substitution arguments.
+The wrapper records `<result>.invocation.json` with the exact intended model,
+reasoning, and argv before execution. Ambient profile/model/extra-argument or provider overrides are rejected. Contracted
+`--execute` currently fails closed with `standalone provider/billing/startup not qualified`; it never invokes the standalone
+binary. No fallback or qualification bypass is provided. Preparation verifies binding only, and cannot count as accepted
+implementation. Existing uncontracted packets retain their prior behavior.
+
 Try the local bootstrap path without GitHub or Codex execution:
 
 ```bash

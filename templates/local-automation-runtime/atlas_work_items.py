@@ -279,6 +279,15 @@ def work_item_context(item: dict[str, Any]) -> dict[str, Any]:
         value = metadata.get(key) or item.get(key)
         if isinstance(value, str) and value.strip():
             context[key] = value.strip()
+    if "local_execution_v1" in metadata:
+        contract = metadata["local_execution_v1"]
+        allowed = {"policy_id", "role_purposes", "changed_interfaces", "unresolved_questions", "complexity_flags"}
+        if isinstance(contract, dict) and not set(contract).difference(allowed):
+            context["local_execution_v1"] = dict(contract)
+        else:
+            # Carry an invalid marker, never arbitrary provider/credential fields.
+            # It must remain present so an invalid request cannot become legacy.
+            context["local_execution_v1"] = {"invalid_contract": True}
     context["workflow_request"] = {
         key: scheduler.get(key) or metadata.get(key) or item.get(key)
         for key in ("workflow_kind", "team_template", "required_outputs")
@@ -562,6 +571,15 @@ class AtlasWorkItemOperationProvider:
             return [f"not ready: {state or 'missing state'}"]
         scheduler = item.get("scheduler") if isinstance(item.get("scheduler"), dict) else {}
         blockers = [f"blocker: {value}" for value in list_value(scheduler.get("blockers") or item.get("blockers"))]
+        if "local_execution_v1" in metadata:
+            import atlas_local_sizing
+            qualification = atlas_local_sizing.qualify(work_item_context(item))
+            if qualification["status"] != "qualified":
+                blockers.append("local sizing: " + qualification["status"] + ": " + "; ".join(qualification.get("reasons") or []))
+            else:
+                checkout = pathlib.Path(execution_repo)
+                if checkout.is_dir() and any((checkout / path).is_dir() for path in work_item_context(item).get("write_scope", [])):
+                    blockers.append("local sizing: explicit write paths include a directory; split into exact files")
         for dependency in list_value(scheduler.get("depends_on") or item.get("depends_on")):
             dependency_item = by_id.get(dependency)
             if dependency_item is None:
@@ -765,6 +783,15 @@ class LocalCommandOperationWorker:
                 status="failed", returncode=2,
                 summary="Azure records require the Azure worker and its authority gates",
             )
+        if "local_execution_v1" in operation.work_item_context:
+            expected_runner = pathlib.Path(__file__).resolve().parent / "atlas-agent-role-runner"
+            valid_runner = bool(self.command and pathlib.Path(self.command[0]).resolve() == expected_runner
+                and len(self.command) == 5 and self.command[1] == "--command-config"
+                and self.command[3] == "--max-roles" and self.command[4].isdigit()
+                and 1 <= int(self.command[4]) <= 100)
+            if not valid_runner:
+                return OperationResult(status="blocked", returncode=2,
+                    summary="Contracted local work requires canonical runner arguments; packet or raw command bypass is forbidden")
         job_id = now_rfc3339().replace(":", "").replace(".", "")
         job_dir = self.jobs_dir / f"atlas-work-item-{safe_id(operation.source_id)}-{job_id}"
         job_dir.mkdir(parents=True, exist_ok=True)
@@ -914,6 +941,16 @@ class LocalCommandOperationWorker:
                 "workflow_selection": atlas_workflows.compact_template_selection_report(selection_report),
                 "workflow_error": "no matching team template",
             }
+        sizing: dict[str, Any] = {}
+        if "local_execution_v1" in operation.work_item_context:
+            import atlas_local_sizing
+            sizing = atlas_local_sizing.qualify(operation.work_item_context,
+                roles=[{"role_id": role.id, "goal_gate": role.goal_gate} for role in template.roles])
+            if sizing["status"] != "qualified":
+                return {"workflow_error": "local sizing: " + sizing["status"] + ": " + "; ".join(sizing.get("reasons") or []),
+                        "local_sizing": sizing}
+            if not any(role.goal_gate for role in template.roles):
+                return {"workflow_error": "model-sized workflows require an independent goal gate", "local_sizing": sizing}
         gates = [role for role in template.roles if role.goal_gate]
         goal_required = template.workflow_kind in {"work-item", "review"} or workflow_kind in {"work-item", "review"} or bool(gates)
         if goal_required:
@@ -926,7 +963,10 @@ class LocalCommandOperationWorker:
             context = operation.work_item_context
             if not any(context.get(key) for key in ("goal", "objective", "description", "body", "task")) or not context.get("acceptance_criteria"):
                 return {"workflow_error": "goal review requires substantive goal/task and acceptance criteria", "goal_review_required": True}
-        fingerprint = content_hash({"context": operation.work_item_context, "template": template.to_dict()})
+        contract_payload = {"context": operation.work_item_context, "template": template.to_dict()}
+        if sizing:
+            contract_payload["local_sizing"] = sizing
+        fingerprint = content_hash(contract_payload)
         rework_count = operation.metadata.get("rework_count", 0)
         try:
             previous_run = self.load_resumable_team_run(store_path, operation.source_id, template.id,
@@ -956,6 +996,7 @@ class LocalCommandOperationWorker:
         return {
             "team_template": template.id,
             "workflow_kind": template.workflow_kind,
+            "local_sizing": sizing,
             "contract_hash": fingerprint,
             "rework_count": rework_count,
             "goal_review_required": goal_required,

@@ -212,6 +212,32 @@ def task_execution_profile(task: dict[str, Any]) -> str:
     return str(definition.get("execution_profile") or definition.get("profile") or "")
 
 
+def is_contracted_task(task: dict[str, Any]) -> bool:
+    context = task.get("work_item_context")
+    return isinstance(context, dict) and "local_execution_v1" in context
+
+
+def validate_contracted_task(task: dict[str, Any]) -> str | None:
+    if not is_contracted_task(task):
+        return None
+    try:
+        import atlas_local_sizing
+
+        atlas_local_sizing.assignment_for_task(task)
+    except (ImportError, ValueError, KeyError, TypeError) as exc:
+        return f"invalid local_execution_v1 assignment: {exc}"
+    return None
+
+
+def contracted_command_allowed(command: list[str] | None) -> bool:
+    if command is None:
+        return False
+    return command in (
+        ["./atlas-agent-role-codex"],
+        [str(RUNTIME_DIR / "atlas-agent-role-codex")],
+    )
+
+
 def command_from_config(task: dict[str, Any], config: dict[str, Any]) -> list[str] | None:
     role_id = str(task.get("role_id") or "")
     agent_ref = str(task.get("agent_ref") or "")
@@ -405,6 +431,29 @@ def main(argv: list[str] | None = None) -> int:
             break
         task = runnable[0]
         command = command_from_config(task, config)
+        if is_contracted_task(task):
+            contract_problem = validate_contracted_task(task)
+            if contract_problem is None and not contracted_command_allowed(command):
+                contract_problem = "contracted role must map directly to ./atlas-agent-role-codex"
+            if contract_problem is not None:
+                result = failed_role_result(
+                    task,
+                    contract_problem,
+                    results_dir / "role-runner.out.txt",
+                )
+                result["status"] = "blocked"
+                result["evidence"].append(str(pathlib.Path(args.command_config)))
+                write_json(role_result_path(results_dir, task), result)
+                produced.append(result)
+                results_by_role[str(result.get("role_id") or "")] = result
+                summary.append({
+                    "role_id": task.get("role_id"),
+                    "phase_index": task.get("phase_index"),
+                    "status": "blocked",
+                    "reason": contract_problem,
+                })
+                apply_result_to_tasks(tasks, result)
+                continue
         if command is None:
             result = failed_role_result(task, "no command mapping", results_dir / "role-runner.out.txt")
             result["status"] = "blocked"
