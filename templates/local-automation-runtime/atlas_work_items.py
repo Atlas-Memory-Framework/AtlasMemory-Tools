@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import pathlib
 import re
@@ -228,6 +229,100 @@ def event(
     return payload
 
 
+def work_item_context(item: dict[str, Any]) -> dict[str, Any]:
+    source_id = item_id(item)
+    scheduler = item.get("scheduler") if isinstance(item.get("scheduler"), dict) else {}
+    metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    # Keep prompt context explicit and bounded. Work-item records also carry
+    # claims, lifecycle, results, evidence, and arbitrary integration metadata;
+    # none of those belong in a role task packet.
+    context: dict[str, Any] = {"title": str(item.get("title") or source_id)}
+    for key in ("description", "body", "goal", "objective", "task"):
+        value = item.get(key)
+        if isinstance(value, str) and value.strip():
+            context[key] = value.strip()
+    for key in ("depends_on", "write_scope", "validation"):
+        values = list_value(scheduler.get(key) or item.get(key))
+        if values:
+            context[key] = values
+    for key in ("execution_repo", "base_branch"):
+        value = scheduler.get(key) or metadata.get(key) or item.get(key)
+        if isinstance(value, str) and value.strip():
+            if key == "execution_repo":
+                try:
+                    parsed = urlsplit(value.strip())
+                except ValueError:
+                    continue
+                # Checkout identity belongs in prompts; remote URL userinfo
+                # does not. Preserve the scheduler's original value separately.
+                if parsed.netloc:
+                    value = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1]).geturl()
+            context[key] = value.strip()
+    for key in ("spec_path", "spec_hash", "source_id", "dispatch_mode"):
+        value = item.get(key) or metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            context[key] = value.strip()
+    for key in ("required_gates", "files_out_of_scope", "acceptance_criteria"):
+        values = list_value(metadata.get(key) or item.get(key))
+        if values:
+            context[key] = values
+    source_plan = metadata.get("source_plan")
+    if isinstance(source_plan, dict):
+        plan_context = {
+            key: source_plan[key]
+            for key in ("path", "hash")
+            if isinstance(source_plan.get(key), str) and source_plan[key].strip()
+        }
+        if plan_context:
+            context["source_plan"] = plan_context
+    for key in ("manifest_leaf_id", "package_id", "package_hash"):
+        value = metadata.get(key) or item.get(key)
+        if isinstance(value, str) and value.strip():
+            context[key] = value.strip()
+    context["workflow_request"] = {
+        key: scheduler.get(key) or metadata.get(key) or item.get(key)
+        for key in ("workflow_kind", "team_template", "required_outputs")
+        if scheduler.get(key) or metadata.get(key) or item.get(key)
+    }
+    prior = item.get("previous_attempts")
+    if isinstance(prior, list) and prior and isinstance(prior[-1], dict):
+        attempt = prior[-1]
+        previous_result = attempt.get("result") if isinstance(attempt.get("result"), dict) else {}
+        previous_evidence = previous_result.get("evidence") if isinstance(previous_result.get("evidence"), dict) else {}
+        review = previous_evidence.get("goal_acceptance")
+        context["rework"] = {"reason": attempt.get("reason"), "evidence": attempt.get("evidence"),
+            "prior_goal_review": {key: review.get(key) for key in ("verdict", "reason", "evidence")} if isinstance(review, dict) else None}
+    return context
+
+
+def content_hash(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def requires_goal_review(item: dict[str, Any]) -> bool:
+    scheduler = item.get("scheduler") if isinstance(item.get("scheduler"), dict) else {}
+    metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    kind = scheduler.get("workflow_kind") or metadata.get("workflow_kind") or item.get("workflow_kind")
+    template = scheduler.get("team_template") or metadata.get("team_template") or item.get("team_template")
+    return kind in {"work-item", "review"} or template in {"work-item-change-lifecycle", "review-evidence-gate"}
+
+
+def accepted_dependency(item: dict[str, Any]) -> bool:
+    if item_state(item) != "done":
+        return False
+    result = item.get("result") if isinstance(item.get("result"), dict) else {}
+    evidence = result.get("evidence") if isinstance(result.get("evidence"), dict) else {}
+    if not requires_goal_review(item) and not evidence.get("goal_review_required"):
+        return True
+    acceptance = evidence.get("goal_acceptance") or {}
+    import atlas_workflows
+    review = {key: acceptance.get(key) for key in ("verdict", "reason", "evidence")} if isinstance(acceptance, dict) else None
+    return (isinstance(acceptance, dict) and acceptance.get("verdict") == "pass"
+            and not atlas_workflows.goal_review_issues(review)
+            and acceptance.get("context_hash") == content_hash(work_item_context(item))
+            and result.get("status") == "done" and result.get("returncode") == 0)
+
+
 def workflow_run_record(result: "OperationResult") -> dict[str, Any] | None:
     evidence = result.evidence if isinstance(result.evidence, dict) else {}
     team_run = evidence.get("team_run")
@@ -235,6 +330,9 @@ def workflow_run_record(result: "OperationResult") -> dict[str, Any] | None:
         return None
     record: dict[str, Any] = {
         "recorded_at": now_rfc3339(),
+        "contract_hash": evidence.get("contract_hash"),
+        "rework_count": evidence.get("rework_count", 0),
+        "goal_acceptance": evidence.get("goal_acceptance"),
         "status": team_run.get("status"),
         "team_run": team_run,
         "workflow_selection": evidence.get("workflow_selection") if isinstance(evidence.get("workflow_selection"), dict) else {},
@@ -414,52 +512,7 @@ class AtlasWorkItemOperationProvider:
         state = item_state(item)
         scheduler = item.get("scheduler") if isinstance(item.get("scheduler"), dict) else {}
         metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
-        # Keep prompt context explicit and bounded. Work-item records also carry
-        # claims, lifecycle, results, evidence, and arbitrary integration metadata;
-        # none of those belong in a role task packet.
-        context: dict[str, Any] = {"title": str(item.get("title") or source_id)}
-        for key in ("description", "body", "goal", "objective", "task"):
-            value = item.get(key)
-            if isinstance(value, str) and value.strip():
-                context[key] = value.strip()
-        for key in ("depends_on", "write_scope", "validation"):
-            values = list_value(scheduler.get(key) or item.get(key))
-            if values:
-                context[key] = values
-        for key in ("execution_repo", "base_branch"):
-            value = scheduler.get(key) or metadata.get(key) or item.get(key)
-            if isinstance(value, str) and value.strip():
-                if key == "execution_repo":
-                    try:
-                        parsed = urlsplit(value.strip())
-                    except ValueError:
-                        continue
-                    # Checkout identity belongs in prompts; remote URL userinfo
-                    # does not. Preserve the scheduler's original value separately.
-                    if parsed.netloc:
-                        value = parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[-1]).geturl()
-                context[key] = value.strip()
-        for key in ("spec_path", "spec_hash", "source_id", "dispatch_mode"):
-            value = item.get(key) or metadata.get(key)
-            if isinstance(value, str) and value.strip():
-                context[key] = value.strip()
-        for key in ("required_gates", "files_out_of_scope", "acceptance_criteria"):
-            values = list_value(metadata.get(key) or item.get(key))
-            if values:
-                context[key] = values
-        source_plan = metadata.get("source_plan")
-        if isinstance(source_plan, dict):
-            plan_context = {
-                key: source_plan[key]
-                for key in ("path", "hash")
-                if isinstance(source_plan.get(key), str) and source_plan[key].strip()
-            }
-            if plan_context:
-                context["source_plan"] = plan_context
-        for key in ("manifest_leaf_id", "package_id", "package_hash"):
-            value = metadata.get(key) or item.get(key)
-            if isinstance(value, str) and value.strip():
-                context[key] = value.strip()
+        context = work_item_context(item)
         labels = list_value(item.get("labels"))
         blockers = self.blockers(item, by_id or {})
         ready = state in READY_STATES and not blockers
@@ -481,6 +534,7 @@ class AtlasWorkItemOperationProvider:
             write_scope=list_value(scheduler.get("write_scope") or item.get("write_scope")),
             metadata={
                 "priority": scheduler.get("priority") or metadata.get("priority") or item.get("priority"),
+                "rework_count": (item.get("lifecycle") if isinstance(item.get("lifecycle"), dict) else {}).get("rework_count", 0),
                 "parallel_group": scheduler.get("parallel_group"),
                 "critical_path_rank": scheduler.get("critical_path_rank"),
                 "combine_policy": scheduler.get("combine_policy"),
@@ -512,7 +566,7 @@ class AtlasWorkItemOperationProvider:
             dependency_item = by_id.get(dependency)
             if dependency_item is None:
                 blockers.append(f"missing dependency: {dependency}")
-            elif item_state(dependency_item) != "done":
+            elif not accepted_dependency(dependency_item):
                 blockers.append(f"open dependency: {dependency}")
         source_id = item_id(item)
         for active_id, active_item in by_id.items():
@@ -606,7 +660,7 @@ class AtlasWorkItemOperationProvider:
             return [evidence for _, evidence in candidates]
 
     def record_result(self, operation: OperationState, result: OperationResult) -> None:
-        status = result.status if result.status in {"done", "failed", "ready", "queued"} else "failed"
+        status = result.status if result.status in {"done", "failed", "ready", "queued", "blocked"} else "failed"
 
         def apply_result(item: dict[str, Any]) -> dict[str, Any]:
             item["status"] = status
@@ -648,6 +702,39 @@ class AtlasWorkItemOperationProvider:
 
         self.store.update_item(operation.source_id, apply_result)
 
+    def requeue_for_rework(self, source_id: str, *, reason: str, evidence: list[str]) -> dict[str, Any]:
+        """Permit one explicit, evidenced rework; never recycle acceptance automatically."""
+        if not isinstance(reason, str) or not reason.strip() or not isinstance(evidence, list) or not evidence or any(
+            not isinstance(value, str) or not value.strip() for value in evidence
+        ):
+            raise ValueError("rework requires a nonempty reason and evidence list")
+
+        def rework(item: dict[str, Any]) -> dict[str, Any]:
+            if item_state(item) != "blocked":
+                raise ValueError("only blocked items can be reworked")
+            lifecycle = item.setdefault("lifecycle", {})
+            if lifecycle.get("rework_count", 0) != 0:
+                raise ValueError("rework budget exhausted (one explicit rework maximum)")
+            item.setdefault("previous_attempts", []).append({
+                "result": item.pop("result", None), "workflow_runs": item.pop("workflow_runs", []),
+                "reason": reason.strip(), "evidence": evidence, "at": now_rfc3339(),
+            })
+            claim = item.pop("claim", None)
+            if claim:
+                item.setdefault("previous_claims", []).append(claim)
+            lifecycle.update(state="ready", rework_count=1, requeue_reason=reason.strip())
+            lifecycle.pop("completed_at", None)
+            item.update(status="ready", state="ready")
+            item.setdefault("evidence", []).append(event("explicit-rework", status="ready", evidence={
+                "reason": reason.strip(), "evidence": evidence, "rework_count": 1,
+            }))
+            return item
+
+        updated = self.store.update_item(source_id, rework)
+        if updated is None:
+            raise ValueError(f"unknown work item: {source_id}")
+        return updated
+
 
 class LocalCommandOperationWorker:
     def __init__(
@@ -685,6 +772,10 @@ class LocalCommandOperationWorker:
         operation_path.write_text(json.dumps(operation.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
         workflow_evidence = self.write_workflow_artifacts(operation, job_dir, job_id, store_path)
         role_results_path = job_dir / "team-role-results.json"
+        if workflow_evidence.get("workflow_error"):
+            return OperationResult(status="blocked", returncode=2,
+                summary="Local workflow blocked: " + str(workflow_evidence["workflow_error"]),
+                evidence={"job_dir": str(job_dir), "operation_path": str(operation_path), **workflow_evidence})
         if not self.command:
             return OperationResult(
                 status="failed",
@@ -742,19 +833,25 @@ class LocalCommandOperationWorker:
         acceptance_missing = workflow_evidence.get("team_run_status") != "complete"
         if acceptance_missing:
             status = "failed"
-        if workflow_evidence.get("team_run_status") == "running":
-            if workflow_evidence.get("completed_roles"):
+        if workflow_evidence.get("team_run_status") == "blocked" or workflow_evidence.get("workflow_result_error"):
+            status = "blocked"
+        elif workflow_evidence.get("team_run_status") == "running":
+            new_completed = set(workflow_evidence.get("completed_roles") or []) - set(workflow_evidence.get("completed_roles_before") or [])
+            if new_completed:
                 status = "ready"
                 workflow_evidence["workflow_continuation"] = {
                     "reason": "required workflow outputs remain incomplete",
                     "next_status": "ready",
                 }
             else:
-                status = "failed"
+                status = "blocked"
                 workflow_evidence["workflow_incomplete"] = {
-                    "reason": "required workflow outputs remain incomplete and no role completed",
-                    "next_status": "failed",
+                    "reason": "required workflow outputs remain incomplete and no new role completed",
+                    "next_status": "blocked",
                 }
+        if workflow_evidence.get("goal_review_required") and status == "done":
+            if (workflow_evidence.get("goal_acceptance") or {}).get("verdict") != "pass":
+                status = "blocked"
         return OperationResult(
             status=status,
             returncode=proc.returncode,
@@ -817,7 +914,25 @@ class LocalCommandOperationWorker:
                 "workflow_selection": atlas_workflows.compact_template_selection_report(selection_report),
                 "workflow_error": "no matching team template",
             }
-        previous_run = self.load_resumable_team_run(store_path, operation.source_id, template.id)
+        gates = [role for role in template.roles if role.goal_gate]
+        goal_required = template.workflow_kind in {"work-item", "review"} or workflow_kind in {"work-item", "review"} or bool(gates)
+        if goal_required:
+            if len(gates) != 1:
+                return {"workflow_error": "goal-reviewed workflows require exactly one independent goal gate", "goal_review_required": True}
+            gate = gates[0]
+            needed = {role.id for role in template.roles if role.id in {"implementation", "test-runner"}}
+            if gate.id in needed or not needed.issubset(set(gate.consumes)):
+                return {"workflow_error": "goal gate must consume implementation and test evidence independently", "goal_review_required": True}
+            context = operation.work_item_context
+            if not any(context.get(key) for key in ("goal", "objective", "description", "body", "task")) or not context.get("acceptance_criteria"):
+                return {"workflow_error": "goal review requires substantive goal/task and acceptance criteria", "goal_review_required": True}
+        fingerprint = content_hash({"context": operation.work_item_context, "template": template.to_dict()})
+        rework_count = operation.metadata.get("rework_count", 0)
+        try:
+            previous_run = self.load_resumable_team_run(store_path, operation.source_id, template.id,
+                contract_hash=fingerprint, rework_count=rework_count, required=goal_required)
+        except (ValueError, OSError, json.JSONDecodeError) as exc:
+            return {"workflow_error": str(exc), "goal_review_required": goal_required, "contract_hash": fingerprint}
         team_run = previous_run or atlas_workflows.TeamRun.start(
             run_id=f"{safe_id(operation.source_id)}-{job_id}",
             template=template,
@@ -841,6 +956,12 @@ class LocalCommandOperationWorker:
         return {
             "team_template": template.id,
             "workflow_kind": template.workflow_kind,
+            "contract_hash": fingerprint,
+            "rework_count": rework_count,
+            "goal_review_required": goal_required,
+            "goal_acceptance": self.goal_acceptance(template, team_run, operation.work_item_context, fingerprint),
+            "completed_roles_before": [role.id for role in template.roles
+                if atlas_workflows.role_result_satisfies_outputs(role, team_run.role_results.get(role.id))],
             "workflow_resumed": previous_run is not None,
             "team_roles": [role.id for role in template.roles],
             "missing_outputs": missing_outputs,
@@ -860,6 +981,7 @@ class LocalCommandOperationWorker:
         store_path: pathlib.Path,
         source_id: str,
         template_id: str,
+        *, contract_hash: str | None = None, rework_count: int = 0, required: bool = False,
     ) -> Any:
         try:
             import atlas_workflows
@@ -876,21 +998,49 @@ class LocalCommandOperationWorker:
                 if not isinstance(run, dict):
                     continue
                 team_run = run.get("team_run") if isinstance(run.get("team_run"), dict) else {}
+                if required and (team_run.get("template_id") != template_id or run.get("contract_hash") != contract_hash
+                                 or run.get("rework_count", 0) != rework_count):
+                    raise ValueError("workflow contract changed or legacy run unbound; explicit replan/rework required")
                 if team_run.get("template_id") != template_id or team_run.get("status") == "complete":
+                    if required:
+                        raise ValueError("completed workflow cannot be redispatched; create new scoped work")
                     continue
                 artifacts = run.get("artifacts") if isinstance(run.get("artifacts"), dict) else {}
                 run_path = artifacts.get("team_run_path")
                 if not run_path:
+                    if required:
+                        raise ValueError("resumable workflow artifact reference is missing")
                     continue
                 source = pathlib.Path(str(run_path))
                 if not source.exists():
+                    if required:
+                        raise ValueError("resumable workflow artifact is missing")
                     continue
                 loaded = atlas_workflows.load_team_run(source)
+                if required and (loaded.work_item_id != source_id or loaded.template_id != template_id):
+                    raise ValueError("resumable workflow identity mismatch")
                 if loaded.template_id == template_id:
                     return loaded
         except Exception:
+            if required:
+                raise
             return None
         return None
+
+    @staticmethod
+    def goal_acceptance(template: Any, run: Any, context: dict[str, Any], fingerprint: str) -> dict[str, Any]:
+        import atlas_workflows
+        gates = [role for role in template.roles if role.goal_gate]
+        result = run.role_results.get(gates[0].id) if len(gates) == 1 else None
+        review = result.goal_review if result is not None else None
+        valid = not atlas_workflows.goal_review_issues(review)
+        verdict = review["verdict"] if valid else "missing" if review is None else "inconclusive"
+        if verdict == "pass" and not atlas_workflows.role_result_satisfies_outputs(gates[0], result):
+            verdict = "inconclusive"
+        return {"verdict": verdict, "reason": review.get("reason") if isinstance(review, dict) else "goal review not available",
+                "evidence": review.get("evidence") if isinstance(review, dict) else [],
+                "role_id": gates[0].id if len(gates) == 1 else None,
+                "context_hash": content_hash(context), "contract_hash": fingerprint}
 
     def apply_workflow_role_results(
         self,
@@ -932,9 +1082,11 @@ class LocalCommandOperationWorker:
             updated["completed_roles"] = [
                 role.id
                 for role in template.roles
-                if role.id in team_run.role_results and team_run.role_results[role.id].status == "complete"
+                if atlas_workflows.role_result_satisfies_outputs(role, team_run.role_results.get(role.id))
             ]
             updated["team_run"] = atlas_workflows.team_run_summary(template, team_run)
+            updated["goal_acceptance"] = self.goal_acceptance(template, team_run,
+                workflow_evidence.get("work_item_context") or {}, workflow_evidence.get("contract_hash") or "")
             return updated
         except Exception as exc:
             updated = dict(workflow_evidence)

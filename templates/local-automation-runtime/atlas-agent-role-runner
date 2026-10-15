@@ -45,11 +45,15 @@ def task_dependency_blockers(task: dict[str, Any]) -> list[str]:
 
 
 def task_is_complete(task: dict[str, Any]) -> bool:
+    gate_review = task.get("goal_review")
+    gate_issues = atlas_workflows.goal_review_issues(gate_review) if task.get("goal_gate") is True else []
     return (
         task.get("status") == "complete"
         and not any(task.get("missing_outputs") or [])
         and not task_contract_issues(task)
         and not task_dependency_blockers(task)
+        and not gate_issues
+        and (task.get("goal_gate") is not True or gate_review.get("verdict") == "pass")
     )
 
 
@@ -79,11 +83,25 @@ def apply_result_to_tasks(tasks: list[dict[str, Any]], result: dict[str, Any]) -
         outputs = result.get("outputs") if isinstance(result.get("outputs"), dict) else {}
         missing = [output for output in task.get("must_produce") or [] if not outputs.get(output)]
         task["contract_issues"] = [str(issue) for issue in result.get("contract_issues") or []]
+        task["goal_review"] = result.get("goal_review")
+        goal_issues = (
+            atlas_workflows.goal_review_issues(result.get("goal_review"))
+            if task.get("goal_gate") is True
+            else []
+        )
+        task["goal_review_issues"] = goal_issues
         task["dependency_blockers"] = [
             str(blocker)
             for blocker in result.get("dependency_blockers") or []
         ]
-        if task["status"] == "complete" and (missing or task["contract_issues"] or task["dependency_blockers"]):
+        if task.get("goal_gate") is True and isinstance(result.get("goal_review"), dict):
+            verdict = result["goal_review"].get("verdict")
+            if verdict != "pass" and not goal_issues:
+                goal_issues = [f"goal review verdict: {verdict}"]
+                task["goal_review_issues"] = goal_issues
+        if task["status"] == "complete" and (
+            missing or task["contract_issues"] or task["dependency_blockers"] or goal_issues
+        ):
             task["status"] = "incomplete"
         task["missing_outputs"] = missing
         task["result"] = result
@@ -111,6 +129,7 @@ def task_blockers(task: dict[str, Any], tasks: list[dict[str, Any]]) -> list[str
     elif task.get("status") != "complete" and missing:
         blockers.append("incomplete output(s): " + ", ".join(missing))
     blockers.extend("contract issue: " + issue for issue in task_contract_issues(task))
+    blockers.extend("goal review issue: " + str(issue) for issue in task.get("goal_review_issues") or [])
     if task.get("status") in {"failed", "blocked", "incomplete"}:
         blockers.append(f"status: {task.get('status')}")
     return blockers
@@ -125,6 +144,8 @@ def incomplete_task_summary(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]
             "missing_outputs": task.get("missing_outputs") or [],
             "contract_issues": task_contract_issues(task),
             "dependency_blockers": task_dependency_blockers(task),
+            "goal_review": task.get("goal_review"),
+            "goal_review_issues": task.get("goal_review_issues") or [],
             "blockers": task_blockers(task, tasks),
         }
         for task in incomplete_tasks(tasks)
@@ -249,6 +270,7 @@ def run_role_task(
     task_path = results_dir / f"{task.get('role_id')}.task.json"
     task_path.write_text(json.dumps(task, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     result_path = role_result_path(results_dir, task)
+    result_path.unlink(missing_ok=True)
     env = os.environ.copy()
     env.update(base_env)
     env.update(
@@ -262,28 +284,44 @@ def run_role_task(
             "ATLAS_ROLE_RESULT_FILE": str(result_path),
         }
     )
-    proc = subprocess.run(
-        resolve_command(command),
-        cwd=str(results_dir),
-        env=env,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        check=False,
-    )
     output_path = result_path.with_suffix(".out.txt")
-    output_path.write_text(proc.stdout or "", encoding="utf-8")
+    try:
+        proc = subprocess.run(
+            resolve_command(command),
+            cwd=str(results_dir),
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+        output_path.write_text(proc.stdout or "", encoding="utf-8")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return failed_role_result(task, f"role command could not run: {exc}", output_path)
     if not result_path.exists():
-        return {
-            "role_id": str(task.get("role_id") or ""),
-            "status": "failed",
-            "outputs": {},
-            "evidence": [str(output_path)],
-            "notes": f"role command exited {proc.returncode} without writing ATLAS_ROLE_RESULT_FILE",
-        }
-    result = read_json(result_path)
+        return failed_role_result(
+            task,
+            f"role command exited {proc.returncode} without writing ATLAS_ROLE_RESULT_FILE",
+            output_path,
+        )
+    try:
+        result = read_json(result_path)
+    except (json.JSONDecodeError, OSError, UnicodeError) as exc:
+        return failed_role_result(task, f"role command wrote a malformed result: {exc}", output_path)
     if not isinstance(result, dict):
-        raise ValueError(f"Role result must be an object: {result_path}")
+        return failed_role_result(task, "role command result must be a JSON object", output_path)
+    expected_role_id = str(task.get("role_id") or "")
+    if "role_id" in result and str(result.get("role_id") or "") != expected_role_id:
+        raw_result_path = result_path.with_name(result_path.stem + ".invalid-role-result.json")
+        result_path.replace(raw_result_path)
+        failed = failed_role_result(
+            task,
+            f"role command returned role_id {result.get('role_id')!r}; expected {expected_role_id!r}",
+            output_path,
+        )
+        failed["evidence"].append(str(raw_result_path))
+        write_json(result_path, failed)
+        return failed
     result.setdefault("role_id", str(task.get("role_id") or ""))
     result.setdefault("status", "complete" if proc.returncode == 0 else "failed")
     result.setdefault("outputs", {})
@@ -293,7 +331,23 @@ def run_role_task(
             evidence.append(str(output_path))
     else:
         result["evidence"] = [str(output_path)]
+    if proc.returncode != 0 and result.get("status") == "complete":
+        result["status"] = "failed"
+        result["notes"] = (str(result.get("notes") or "").strip() + "\n" +
+                           f"Rejected complete result because role command exited {proc.returncode}.").strip()
     write_json(result_path, result)
+    return result
+
+
+def failed_role_result(task: dict[str, Any], notes: str, evidence_path: pathlib.Path) -> dict[str, Any]:
+    result = {
+        "role_id": str(task.get("role_id") or ""),
+        "status": "failed",
+        "outputs": {},
+        "evidence": [str(evidence_path)],
+        "notes": notes,
+    }
+    write_json(role_result_path(evidence_path.parent, task), result)
     return result
 
 
@@ -352,15 +406,17 @@ def main(argv: list[str] | None = None) -> int:
         task = runnable[0]
         command = command_from_config(task, config)
         if command is None:
-            summary.append(
-                {
-                    "role_id": task.get("role_id"),
-                    "phase_index": task.get("phase_index"),
-                    "status": "skipped",
-                    "reason": "no command mapping",
-                }
-            )
-            task["status"] = "blocked"
+            result = failed_role_result(task, "no command mapping", results_dir / "role-runner.out.txt")
+            result["status"] = "blocked"
+            produced.append(result)
+            results_by_role[str(result.get("role_id") or "")] = result
+            summary.append({
+                "role_id": task.get("role_id"),
+                "phase_index": task.get("phase_index"),
+                "status": "blocked",
+                "reason": "no command mapping",
+            })
+            apply_result_to_tasks(tasks, result)
             continue
         summary.append(
             {

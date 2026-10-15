@@ -505,6 +505,158 @@ class AtlasRoleRunnerTests(unittest.TestCase):
         self.assertIn("agent_ids", config)
         self.assertIn("profiles", config)
 
+    def test_goal_gate_pass_allows_rollup_but_fail_inconclusive_and_missing_verdict_block_it(self) -> None:
+        if not shutil.which("python3"):
+            self.skipTest("python3 command unavailable")
+        reviews = {
+            "pass": {"verdict": "pass", "reason": "Goal met", "evidence": ["acceptance.md"]},
+            "fail": {"verdict": "fail", "reason": "Goal missed", "evidence": ["gap.md"]},
+            "inconclusive": {"verdict": "inconclusive", "reason": "Need evidence", "evidence": ["tests.log"]},
+            "missing": {"reason": "Missing verdict", "evidence": ["evidence.md"]},
+        }
+        for label, review in reviews.items():
+            with self.subTest(verdict=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                tasks = root / "tasks.json"
+                results = root / "results.json"
+                config = root / "commands.json"
+                tasks.write_text(json.dumps({"tasks": [
+                    {"role_id": "gate", "status": "pending", "goal_gate": True,
+                     "consumes": [], "must_produce": ["alignment"], "missing_outputs": ["alignment"]},
+                    {"role_id": "rollup", "status": "pending", "consumes": ["gate"],
+                     "must_produce": ["decision"], "missing_outputs": ["decision"]},
+                ]}), encoding="utf-8")
+                review_json = json.dumps(review)
+                config.write_text(json.dumps({"roles": {
+                    "gate": ["python3", "-c", (
+                        "import json,os; json.dump({'status':'complete','outputs':{'alignment':'done'},"
+                        f"'goal_review':json.loads({review_json!r})" + "},open(os.environ['ATLAS_ROLE_RESULT_FILE'],'w'))"
+                    )],
+                    "rollup": ["python3", "-c", (
+                        "import json,os; json.dump({'status':'complete','outputs':{'decision':'rolled'}},"
+                        "open(os.environ['ATLAS_ROLE_RESULT_FILE'],'w'))"
+                    )],
+                }}), encoding="utf-8")
+                rc = self.runner.main([
+                    "--tasks", str(tasks), "--results", str(results), "--command-config", str(config),
+                    "--results-dir", str(root / "run"),
+                ])
+                saved = json.loads(results.read_text(encoding="utf-8"))
+                task_payload = json.loads(tasks.read_text(encoding="utf-8"))["tasks"]
+                executed = [item["role_id"] for item in saved]
+                if label == "pass":
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(executed, ["gate", "rollup"])
+                    self.assertEqual(task_payload[0]["goal_review"], review)
+                else:
+                    self.assertEqual(rc, 3)
+                    self.assertEqual(executed, ["gate"])
+                    self.assertEqual(task_payload[0]["goal_review"], review)
+                    self.assertNotEqual(task_payload[0]["status"], "complete")
+                    self.assertNotEqual(task_payload[1]["status"], "complete")
+
+    def test_runner_persists_missing_mapping_and_missing_or_malformed_results(self) -> None:
+        if not shutil.which("python3"):
+            self.skipTest("python3 command unavailable")
+        cases = {
+            "unmapped": {},
+            "missing-result": {"roles": {"gate": ["python3", "-c", "pass"]}},
+            "malformed-result": {"roles": {"gate": ["python3", "-c", (
+                "import os; open(os.environ['ATLAS_ROLE_RESULT_FILE'],'w').write('{')"
+            )]}},
+        }
+        for label, config_payload in cases.items():
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                tasks = root / "tasks.json"
+                results = root / "results.json"
+                config = root / "commands.json"
+                tasks.write_text(json.dumps({"tasks": [
+                    {"role_id": "gate", "status": "pending", "goal_gate": True,
+                     "consumes": [], "must_produce": ["alignment"], "missing_outputs": ["alignment"]},
+                    {"role_id": "rollup", "status": "pending", "consumes": ["gate"],
+                     "must_produce": ["decision"], "missing_outputs": ["decision"]},
+                ]}), encoding="utf-8")
+                config.write_text(json.dumps(config_payload), encoding="utf-8")
+                rc = self.runner.main([
+                    "--tasks", str(tasks), "--results", str(results), "--command-config", str(config),
+                    "--results-dir", str(root / "run"),
+                ])
+                saved = json.loads(results.read_text(encoding="utf-8"))
+                task_payload = json.loads(tasks.read_text(encoding="utf-8"))["tasks"]
+                self.assertEqual(rc, 3)
+                self.assertEqual([item["role_id"] for item in saved], ["gate"])
+                self.assertIn(saved[0]["status"], {"failed", "blocked"})
+                self.assertEqual(task_payload[0]["status"], saved[0]["status"])
+                self.assertNotEqual(task_payload[1]["status"], "complete")
+
+    def test_nonzero_command_cannot_complete_even_with_complete_json(self) -> None:
+        if not shutil.which("python3"):
+            self.skipTest("python3 command unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task = {"role_id": "author", "must_produce": ["summary"]}
+            result = self.runner.run_role_task(
+                task,
+                ["python3", "-c", (
+                    "import json,os,sys; json.dump({'status':'complete','outputs':{'summary':'done'}},"
+                    "open(os.environ['ATLAS_ROLE_RESULT_FILE'],'w')); sys.exit(7)"
+                )],
+                results_dir=root,
+                base_env={},
+            )
+        self.assertEqual(result["status"], "failed")
+
+    def test_mismatched_role_result_is_persisted_as_failure_without_retry_or_gate_spoofing(self) -> None:
+        if not shutil.which("python3"):
+            self.skipTest("python3 command unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tasks = root / "tasks.json"
+            results = root / "results.json"
+            config = root / "commands.json"
+            count = root / "invoked.txt"
+            results_dir = root / "run"
+            tasks.write_text(json.dumps({"tasks": [
+                {"role_id": "gate", "status": "pending", "goal_gate": True,
+                 "consumes": [], "must_produce": ["alignment"], "missing_outputs": ["alignment"]},
+                {"role_id": "rollup", "status": "pending", "consumes": ["gate"],
+                 "must_produce": ["decision"], "missing_outputs": ["decision"]},
+            ]}), encoding="utf-8")
+            impostor_result = {
+                "role_id": "rollup",
+                "status": "complete",
+                "outputs": {"alignment": "done"},
+                "goal_review": {"verdict": "pass", "reason": "Goal met", "evidence": ["evidence.md"]},
+            }
+            gate_command = (
+                "import json,os; "
+                f"open({str(count)!r},'a').write('x'); "
+                f"json.dump({impostor_result!r},open(os.environ['ATLAS_ROLE_RESULT_FILE'],'w'))"
+            )
+            config.write_text(json.dumps({"roles": {
+                "gate": ["python3", "-c", gate_command],
+                "rollup": ["python3", "-c", "pass"],
+            }}), encoding="utf-8")
+            rc = self.runner.main([
+                "--tasks", str(tasks), "--results", str(results), "--command-config", str(config),
+                "--results-dir", str(results_dir),
+            ])
+            saved = json.loads(results.read_text(encoding="utf-8"))
+            task_payload = json.loads(tasks.read_text(encoding="utf-8"))["tasks"]
+            raw_result = json.loads((results_dir / "gate.invalid-role-result.json").read_text(encoding="utf-8"))
+            invoked = count.read_text(encoding="utf-8")
+
+        self.assertEqual(rc, 3)
+        self.assertEqual(invoked, "x")
+        self.assertEqual([item["role_id"] for item in saved], ["gate"])
+        self.assertEqual(saved[0]["status"], "failed")
+        self.assertIn("expected 'gate'", saved[0]["notes"])
+        self.assertTrue(saved[0]["evidence"][-1].endswith("gate.invalid-role-result.json"))
+        self.assertEqual(raw_result, impostor_result)
+        self.assertEqual(task_payload[0]["status"], "failed")
+        self.assertNotEqual(task_payload[1]["status"], "complete")
+
 
 if __name__ == "__main__":
     unittest.main()

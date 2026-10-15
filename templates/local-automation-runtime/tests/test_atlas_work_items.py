@@ -304,6 +304,7 @@ class AtlasWorkItemProviderTests(unittest.TestCase):
             # operation projection can resume it and regenerate the same context.
             stored = self.read_items(store_path)[0]
             stored["workflow_runs"] = [{
+                "contract_hash": refreshed["contract_hash"], "rework_count": 0,
                 "team_run": json.loads(Path(refreshed["team_run_path"]).read_text(encoding="utf-8")),
                 "artifacts": {"team_run_path": refreshed["team_run_path"]},
             }]
@@ -826,7 +827,7 @@ class AtlasWorkItemProviderTests(unittest.TestCase):
                     {
                         "id": "single-role",
                         "name": "Single Role",
-                        "workflow_kind": "review",
+                        "workflow_kind": "artifact-review",
                         "roles": [
                             {
                                 "id": "review",
@@ -1011,7 +1012,7 @@ class AtlasWorkItemProviderTests(unittest.TestCase):
                     {
                         "id": "two-role",
                         "name": "Two Role",
-                        "workflow_kind": "review",
+                        "workflow_kind": "artifact-review",
                         "roles": [
                             {
                                 "id": "review",
@@ -1089,7 +1090,7 @@ class AtlasWorkItemProviderTests(unittest.TestCase):
                     {
                         "id": "single-role",
                         "name": "Single Role",
-                        "workflow_kind": "review",
+                        "workflow_kind": "artifact-review",
                         "roles": [
                             {
                                 "id": "review",
@@ -1131,10 +1132,10 @@ class AtlasWorkItemProviderTests(unittest.TestCase):
             team_run = json.loads(Path(evidence["team_run_path"]).read_text(encoding="utf-8"))
 
         self.assertEqual(processed, 1)
-        self.assertEqual(item["status"], "failed")
+        self.assertEqual(item["status"], "blocked")
         self.assertEqual(item["result"]["returncode"], 0)
-        self.assertEqual(evidence["team_run_status"], "running")
-        self.assertEqual(evidence["workflow_incomplete"]["next_status"], "failed")
+        self.assertEqual(evidence["team_run_status"], "blocked")
+        self.assertNotIn("workflow_continuation", evidence)
         self.assertEqual(evidence["completed_roles"], [])
         self.assertEqual(evidence["attempted_roles"], ["review"])
         self.assertEqual(team_run["role_results"]["review"]["status"], "incomplete")
@@ -1155,7 +1156,7 @@ class AtlasWorkItemProviderTests(unittest.TestCase):
                     {
                         "id": "two-role",
                         "name": "Two Role",
-                        "workflow_kind": "review",
+                        "workflow_kind": "artifact-review",
                         "roles": [
                             {
                                 "id": "review",

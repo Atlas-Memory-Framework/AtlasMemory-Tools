@@ -122,12 +122,36 @@ validation commands, scope, checkout/base identity, and plan/spec references whe
 excludes lifecycle, claim, result, evidence, and unrelated metadata. It is carried through role-result refresh and resume,
 and the Codex wrapper includes it in the prompt. Reference paths are context for the worker; the runtime does not load
 their contents or verify their hashes here. Supply an explicit local checkout path and substantive instructions before
-real execution. Changes to a queued item's goals do not invalidate previously completed roles automatically.
+real execution. Goal-reviewed resumes bind the complete context and template contract; changed inputs block reuse and
+require explicit replanning or rework. Declared plan/spec identities are included; reference contents are not read here.
 
 The `work-item-change-lifecycle` template runs implementation, then tests, then independent code and goal-alignment
-reviews, then evidence rollup. Both reviewers consume implementation and test results. Completion means the declared
-output contracts are satisfied; a non-empty review result is not itself an acceptance decision. Evaluate actual behavior
-against the original goals and route negative findings before accepting a change.
+reviews, then evidence rollup. Both reviewers consume implementation and test results. `work-item` and `review` workflows
+require exactly one independent `goal_gate`, substantive source goals, and acceptance criteria. That role must return
+`goal_review` separately from its outputs:
+
+```json
+{"verdict": "pass", "reason": "Observed behavior meets the supplied criteria.", "evidence": ["path/to/result.json"]}
+```
+
+The exact verdicts are `pass`, `fail`, and `inconclusive`; reason and evidence must be nonempty. Only a complete role with
+valid `pass` evidence and no contract issues satisfies the gate. Missing/malformed/negative reviews, failed commands,
+and incomplete attempted roles persist `blocked` state. Positive rollup prose cannot override the gate. Dependent work
+requires a current structured pass, including the current goal and workflow request hash. The reviewer still owns the
+semantic judgment: a synthetic fake pass verifies wiring only.
+
+Budget pauses return to `ready` only after newly completed roles; prior progress alone cannot cause repeated dispatch.
+To prepare one bounded rework after diagnosis, use:
+
+```bash
+./atlas-agent-work-item-rework ./work-items.json --id LOCAL-WI-001 \
+  --reason "Address the evidenced goal-review finding" --evidence ./review-finding.json
+```
+
+Only blocked items qualify. The fixed budget permits one explicit rework, archives prior run/result evidence, carries
+the rationale and prior goal verdict into fresh role packets, and starts a fresh run. A second rework request is rejected;
+the scheduler never starts a model repair loop automatically. Generic evidence-only workflow kinds remain available, but
+cannot substitute for the goal-reviewed `work-item`/`review` contracts.
 
 This is external bootstrap tooling, separate from Atlas-native runtime capability. Queue state, scheduling, packets, and
 results stay local in this lane. A source checkout may use Azure Repos while local task identity remains local; this lane

@@ -54,6 +54,17 @@ class AtlasRoleCodexTests(unittest.TestCase):
         self.assertIn("- test_gaps", prompt)
         self.assertIn("`/tmp/result.json`", prompt)
 
+    def test_goal_gate_prompt_has_separate_typed_contract_and_acceptance_warning(self) -> None:
+        task = self.role_task() | {"goal_gate": True}
+        prompt = self.role_codex.build_prompt(task, "/tmp/result.json")
+
+        self.assertIn("\"goal_review\"", prompt)
+        self.assertIn('"verdict": "pass"', prompt)
+        self.assertIn('"reason": "Why the goal is or is not met"', prompt)
+        self.assertIn('"evidence": ["Concrete evidence supporting the verdict"]', prompt)
+        self.assertIn("Passing tests alone does not", prompt)
+        self.assertIn("separate from `outputs`", prompt)
+
     def test_prepare_mode_writes_failed_result_and_prompt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -128,6 +139,22 @@ class AtlasRoleCodexTests(unittest.TestCase):
         self.assertEqual(payload["status"], "complete")
         self.assertEqual(sorted(payload["outputs"]), ["correctness_findings", "test_gaps"])
         self.assertTrue(payload["outputs"]["correctness_findings"])
+
+    def test_fake_codex_emits_explicitly_synthetic_review_only_for_goal_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            task = root / "task.json"
+            result = root / "result.json"
+            task.write_text(json.dumps(self.role_task() | {"goal_gate": True}), encoding="utf-8")
+            rc = self.role_codex.main([
+                "--task", str(task), "--result", str(result), "--execute", "--allow-execute",
+                "--timeout-seconds", "0", "--codex-command", "./atlas-agent-role-fake-codex",
+            ])
+            payload = json.loads(result.read_text(encoding="utf-8"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(payload["goal_review"]["verdict"], "pass")
+        self.assertIn("Synthetic", payload["goal_review"]["reason"])
+        self.assertIn("synthetic", payload["notes"].lower())
 
     def test_execute_with_allow_uses_result_env_and_records_log(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -35,6 +35,12 @@ def markdown_list(values: list[str]) -> str:
 def build_prompt(task: dict[str, Any], result_path: str | pathlib.Path) -> str:
     role_id = str(task.get("role_id") or "")
     outputs = [str(item) for item in task.get("must_produce") or []]
+    goal_review_stub = (
+        ',\n  "goal_review": {"verdict": "pass", "reason": "Why the goal is or is not met", '
+        '"evidence": ["Concrete evidence supporting the verdict"]}'
+        if task.get("goal_gate") is True
+        else ""
+    )
     prompt = f"""You are executing one Atlas workflow role.
 
 Role: {role_id}
@@ -51,6 +57,7 @@ Required outputs:
 
 Acceptance criteria:
 {markdown_list([str(item) for item in task.get("acceptance_criteria") or []])}
+{goal_gate_instructions(task)}
 
 Task packet:
 ```json
@@ -69,7 +76,7 @@ The JSON object must have this shape:
 {output_json_stub(outputs)}
   }},
   "evidence": [],
-  "notes": ""
+  "notes": ""{goal_review_stub}
 }}
 ```
 
@@ -77,6 +84,28 @@ Do not mark status complete unless every required output has a concrete, non-emp
 If you cannot produce every required output, write status "failed" and explain the gap in notes.
 """
     return prompt
+
+
+def goal_gate_instructions(task: dict[str, Any]) -> str:
+    if task.get("goal_gate") is not True:
+        return ""
+    return '''
+Goal review gate:
+This field is separate from `outputs` and is required for this marked role. Review whether
+the user's underlying goal and acceptance criteria are met. Passing tests alone does not
+mean the goal is accepted; consider the requested behavior, intent, and evidence.
+Use exactly one of `pass`, `fail`, or `inconclusive` for verdict, a nonblank reason,
+and a nonempty list of nonblank evidence strings. Do not add fields.
+
+Required `goal_review` object shape:
+```json
+{
+  "verdict": "pass",
+  "reason": "Why the goal is or is not met",
+  "evidence": ["Concrete evidence supporting the verdict"]
+}
+```
+'''
 
 
 def output_json_stub(outputs: list[str]) -> str:
@@ -239,6 +268,10 @@ def main(argv: list[str] | None = None) -> int:
     result.setdefault("role_id", str(task.get("role_id") or ""))
     result.setdefault("outputs", {})
     result.setdefault("status", "complete" if proc.returncode == 0 else "failed")
+    if proc.returncode != 0 and result.get("status") == "complete":
+        result["status"] = "failed"
+        result["notes"] = (str(result.get("notes") or "").strip() + "\n" +
+                           f"Rejected complete result because Codex exited {proc.returncode}.").strip()
     write_json(result_path, result)
     return 0 if proc.returncode == 0 and result.get("status") == "complete" else 2
 

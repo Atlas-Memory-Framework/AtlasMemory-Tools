@@ -36,6 +36,7 @@
       "agent_ref": "agent-registry://semantic-alignment",
       "skills": ["plan-execution-readiness"],
       "consumes": ["implementation", "test-runner"],
+      "goal_gate": true,
       "must_produce": ["plan_alignment", "intent_model_alignment", "behavioral_risks", "vision_drift_notes"],
       "acceptance_criteria": ["Checks that the change still matches the broader plan, Intent Model, anti-targets, and product intent."]
     },
