@@ -440,6 +440,183 @@ def add_scope_waiver(plan: str, executable_count: int) -> str:
 
 
 class PlanValidatorTests(unittest.TestCase):
+    def test_explicit_no_findings_disposition_passes(self) -> None:
+        module = load_validator_module()
+        plan = base_plan()
+        start = plan.index("### Zero-Context Review")
+        end = plan.index("### Expert Technical Review")
+        block = plan[start:end]
+        old = """- Findings (schema):
+  - Missing context:
+    - F-001: none
+- Disposition:
+  - Reject: F-001 -> no issue
+"""
+        self.assertIn(old, block)
+        block = block.replace(old, "- Findings: none\n- Disposition: No actionable findings.\n")
+        plan = plan[:start] + block + plan[end:]
+        digest = module.reviewed_plan_hash(plan)
+        plan = plan.replace("sha256:" + "0" * 64, "sha256:" + digest)
+
+        result = next(result for result in module.validate(plan) if result.gate == "PlanningReviewsComplete")
+
+        self.assertEqual(result.status, "Pass", result.messages)
+
+    def test_review_requires_disposition_for_every_finding(self) -> None:
+        module = load_validator_module()
+        plan = base_plan()
+        start = plan.index("### Zero-Context Review")
+        end = plan.index("### Expert Technical Review")
+        block = plan[start:end].replace(
+            "- Missing context:\n    - F-001: none",
+            "- Missing context:\n    - F-001: none\n    - F-002: another observation",
+        )
+        plan = plan[:start] + block + plan[end:]
+        digest = module.reviewed_plan_hash(plan)
+        plan = plan.replace("sha256:" + "0" * 64, "sha256:" + digest)
+
+        result = next(result for result in module.validate(plan) if result.gate == "PlanningReviewsComplete")
+
+        self.assertEqual(result.status, "Fail")
+        self.assertTrue(any("missing exhaustive disposition entries" in message for message in result.messages))
+
+    def test_no_findings_text_does_not_hide_undispositioned_finding(self) -> None:
+        module = load_validator_module()
+        plan = base_plan()
+        start = plan.index("### Zero-Context Review")
+        end = plan.index("### Expert Technical Review")
+        block = plan[start:end].replace(
+            "- Findings (schema):\n  - Missing context:\n    - F-001: none\n- Disposition:\n  - Reject: F-001 -> no issue",
+            "- Findings: none\n  - Unresolved issue: F-001 still present\n- Disposition: No actionable findings.",
+        )
+        plan = plan[:start] + block + plan[end:]
+        digest = module.reviewed_plan_hash(plan)
+        plan = plan.replace("sha256:" + "0" * 64, "sha256:" + digest)
+
+        result = next(result for result in module.validate(plan) if result.gate == "PlanningReviewsComplete")
+
+        self.assertEqual(result.status, "Fail")
+        self.assertTrue(any("missing exhaustive disposition entries" in message for message in result.messages))
+
+    def test_empty_disposition_requires_affirmative_declaration_inside_section(self) -> None:
+        module = load_validator_module()
+        invalid_blocks = (
+            "Findings: none",
+            "Findings: no findings\nDisposition:\n",
+            "Notes: no actionable findings\nDisposition:\n",
+            "Disposition: Cannot confirm no findings.",
+        )
+        for block in invalid_blocks:
+            with self.subTest(block=block):
+                self.assertFalse(module.block_has_disposition(block))
+
+    def test_empty_disposition_accepts_canonical_inline_or_nested_statement(self) -> None:
+        module = load_validator_module()
+        self.assertTrue(module.block_has_disposition("Findings: none\nDisposition: No actionable findings."))
+        self.assertTrue(module.block_has_disposition("Findings: none\nDisposition:\n  - No actionable findings; review complete."))
+
+    def test_quoted_disposition_example_in_finding_prose_does_not_count(self) -> None:
+        module = load_validator_module()
+        block = "Findings: The example 'Reject: F-001' is not our disposition.\nDisposition:"
+        self.assertFalse(module.block_has_disposition(block))
+
+    def test_disposition_section_stops_at_peer_or_heading(self) -> None:
+        module = load_validator_module()
+        invalid_blocks = (
+            "Findings: none\nDisposition:\n- Notes:\n  - No actionable findings.",
+            "Findings: none\nDisposition:\n#### Historical review\nNo findings.",
+            "Findings:\n  - F-001: issue\nDisposition:\n- History:\n  - Reject: F-001 -> example",
+        )
+        for block in invalid_blocks:
+            with self.subTest(block=block):
+                self.assertFalse(module.block_has_disposition(block))
+
+    def test_disposition_accepts_only_complete_affirmative_empty_state(self) -> None:
+        module = load_validator_module()
+        accepted = (
+            "Disposition: No findings",
+            "Disposition: No actionable findings.",
+            "Disposition:\n  - No findings to disposition; no amendment needed.",
+        )
+        rejected = (
+            "Disposition: No findings yet",
+            "Disposition: No findings have been reviewed",
+            "Disposition: pending",
+        )
+        for block in accepted:
+            with self.subTest(block=block):
+                self.assertTrue(module.block_has_disposition(block))
+        for block in rejected:
+            with self.subTest(block=block):
+                self.assertFalse(module.block_has_disposition(block))
+
+    def test_indented_disposition_entries_stop_before_sibling_notes(self) -> None:
+        module = load_validator_module()
+        block = "Findings:\n  - F-001: issue\n- Disposition:\n  - Accept: F-001 -> fixed\n- Notes:\n  - Reject: F-002 -> example"
+        self.assertFalse(module.block_has_disposition(block))
+        self.assertFalse(module.block_has_disposition("Findings:\n  - F-001: issue\n- Disposition:\n- Notes:\n  - Accept: F-001 -> example"))
+
+    def test_findings_after_disposition_still_require_real_dispositions(self) -> None:
+        module = load_validator_module()
+        self.assertFalse(module.block_has_disposition(
+            "- Disposition: No findings.\n- Findings:\n  - F-001: unresolved issue"
+        ))
+        self.assertFalse(module.block_has_disposition(
+            "- Findings:\n  - F-001: issue one\n- Disposition:\n  - Accept: F-001 -> fixed\n"
+            "- Additional findings:\n  - F-002: issue two"
+        ))
+
+    def test_nested_or_fenced_disposition_examples_do_not_count(self) -> None:
+        module = load_validator_module()
+        invalid_blocks = (
+            "- Findings: none\n- Disposition:\n  - Examples:\n    - No findings.",
+            "- Findings: F-001 issue\n- Disposition:\n  - Examples:\n    - Reject: F-001 -> example only",
+            "- Findings: none\n- Disposition:\n  ```text\n  No findings.\n  ```",
+            "- Findings: F-001 issue\n- Disposition:\n  ```text\n  Reject: F-001 -> example only\n  ```",
+        )
+        for block in invalid_blocks:
+            with self.subTest(block=block):
+                self.assertFalse(module.block_has_disposition(block))
+
+    def test_fenced_or_nested_fake_disposition_headers_do_not_count(self) -> None:
+        module = load_validator_module()
+        invalid_blocks = (
+            "- Findings: none\n- Example:\n  ```text\n  Disposition: No findings.\n  ```\n- Disposition:",
+            "- Findings: F-001 issue\n- Example:\n  ```text\n  Disposition: Accept: F-001 -> example only\n  ```\n- Disposition:",
+            "- Findings: none\n- Examples:\n  - Disposition: No findings.\n- Disposition:",
+        )
+        for block in invalid_blocks:
+            with self.subTest(block=block):
+                self.assertFalse(module.block_has_disposition(block))
+
+    def test_fenced_content_cannot_reduce_direct_child_indent(self) -> None:
+        module = load_validator_module()
+        block = "- Findings: F-001 issue\n- Disposition:\n  ```text\n example text\n  ```\n  - Accept: F-001 -> fixed"
+        self.assertTrue(module.block_has_disposition(block))
+
+    def test_nested_fake_findings_field_cannot_set_disposition_peer_depth(self) -> None:
+        module = load_validator_module()
+        block = (
+            "- Missing context:\n  - F-001: unresolved issue\n"
+            "- Examples:\n  - Findings: none\n"
+            "  - Disposition: Reject: F-001 -> example only\n"
+            "- Disposition:\n"
+        )
+        self.assertFalse(module.block_has_disposition(block))
+
+    def test_plain_peer_list_item_sets_disposition_depth(self) -> None:
+        module = load_validator_module()
+        block = "- Reviewer: reviewer\n- Example\n  - Disposition: No findings.\n"
+        self.assertFalse(module.block_has_disposition(block))
+
+    def test_fenced_heading_does_not_end_disposition_section(self) -> None:
+        module = load_validator_module()
+        block = (
+            "- Findings: F-001 issue\n- Disposition:\n  ```text\n"
+            "  # Example heading\n  ```\n  - Accept: F-001 -> fixed"
+        )
+        self.assertTrue(module.block_has_disposition(block))
+
     def test_passing_plan_accepts_matching_review_hashes(self) -> None:
         module = load_validator_module()
         plan = base_plan()

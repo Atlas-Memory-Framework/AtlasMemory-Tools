@@ -542,7 +542,101 @@ def review_blocks(planning_reviews: str) -> dict[str, str]:
 
 
 def block_has_disposition(block: str) -> bool:
-    return "Disposition:" in block and re.search(r"\b(Accept|Reject|Defer):\s*F-\d+", block) is not None
+    lines = block.splitlines()
+    fenced_lines: set[int] = set()
+    fence_char: str | None = None
+    fence_length = 0
+    for index, line in enumerate(lines):
+        stripped = line.lstrip(" \t")
+        fence = re.match(r"(`{3,}|~{3,})(.*)$", stripped)
+        if fence_char is not None:
+            fenced_lines.add(index)
+            if re.fullmatch(re.escape(fence_char) + r"{" + str(fence_length) + r",}[ \t]*", stripped):
+                fence_char = None
+                fence_length = 0
+        elif fence is not None:
+            fenced_lines.add(index)
+            fence_char = fence.group(1)[0]
+            fence_length = len(fence.group(1))
+
+    visible_field_indents: list[int] = []
+    metadata_fields = {"reviewer", "refreshedat", "reviewedplanhash"}
+    for index, line in enumerate(lines):
+        if index in fenced_lines or not re.match(r"^[ \t]*(?:-[ \t]+|[A-Za-z][A-Za-z0-9_ /-]*:)", line):
+            continue
+        label = re.match(r"^[ \t]*(?:-[ \t]*)?([A-Za-z][A-Za-z0-9_ /-]*):", line)
+        if label and label.group(1).strip().lower().replace(" ", "") in metadata_fields:
+            continue
+        visible_field_indents.append(len(line) - len(line.lstrip(" \t")))
+    peer_field_indent = min(visible_field_indents, default=None)
+    header_index = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if index not in fenced_lines
+            and re.match(r"^[ \t]*(?:-[ \t]*)?Disposition:[ \t]*[^\r\n]*$", line, re.IGNORECASE)
+            and (
+                peer_field_indent is None
+                or len(line) - len(line.lstrip(" \t")) == peer_field_indent
+            )
+        ),
+        None,
+    )
+    if header_index is None:
+        return False
+    header = lines[header_index]
+    header_indent = len(header) - len(header.lstrip(" \t"))
+    inline_match = re.match(r"^[ \t]*(?:-[ \t]*)?Disposition:[ \t]*([^\r\n]*)$", header, re.IGNORECASE)
+    assert inline_match is not None
+    disposition_lines = [inline_match.group(1)]
+    disposition_child_indexes: list[int] = []
+    for index, line in enumerate(lines[header_index + 1 :], start=header_index + 1):
+        if index not in fenced_lines and re.match(r"^[ \t]*#{1,6}(?:[ \t]+|$)", line):
+            break
+        if not line.strip():
+            disposition_lines.append(line)
+            disposition_child_indexes.append(index)
+            continue
+        line_indent = len(line) - len(line.lstrip(" \t"))
+        if line_indent <= header_indent:
+            break
+        disposition_lines.append(line)
+        disposition_child_indexes.append(index)
+
+    child_lines = [
+        line
+        for line, index in zip(disposition_lines[1:], disposition_child_indexes)
+        if line.strip() and index not in fenced_lines
+    ]
+    child_indent = min(
+        (len(line) - len(line.lstrip(" \t")) for line in child_lines),
+        default=None,
+    )
+    eligible_lines = [disposition_lines[0]]
+    for line, index in zip(disposition_lines[1:], disposition_child_indexes):
+        if not line.strip() or index in fenced_lines:
+            continue
+        line_indent = len(line) - len(line.lstrip(" \t"))
+        if child_indent is not None and line_indent == child_indent:
+            eligible_lines.append(line.lstrip(" \t"))
+
+    finding_ids = {finding.upper() for finding in re.findall(r"\bF-\d+\b", block, re.IGNORECASE)}
+    decision_ids = {
+        finding.upper()
+        for finding in re.findall(
+            r"^(?:-[ \t]*)?(?:Accept|Reject|Defer):[ \t]*(F-\d+)\b",
+            "\n".join(eligible_lines),
+            re.IGNORECASE | re.MULTILINE,
+        )
+    }
+    if finding_ids:
+        return bool(decision_ids) and finding_ids.issubset(decision_ids)
+    empty_declaration = re.compile(
+        r"^[ \t]*(?:-[ \t]*)?no (?:actionable findings|findings to disposition|findings)"
+        r"(?:\.|;[ \t]+[^\r\n]+)?[ \t]*$",
+        re.IGNORECASE,
+    )
+    return any(empty_declaration.fullmatch(line) for line in eligible_lines)
 
 
 def block_is_na_with_rationale(block: str) -> bool:
