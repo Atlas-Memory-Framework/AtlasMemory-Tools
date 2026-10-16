@@ -25,7 +25,7 @@ Inputs are nonempty and sorted by unique absolute path; digests are valid and un
 
 `template_source.mode` is `directory` or `file`; candidates are a nonempty sorted unique list of absolute paths. File mode has exactly `[path]` and that is the sole `team_template` input. Directory mode candidates must be immediate children of `path`, end in `.json`, and each must be a declared `team_template` input; every template input must appear in candidates. B1 does not assert directory membership. The private input guard checks the complete candidate set before reading any template bytes and rechecks it at each checkpoint.
 
-`_decode_cycle_pins` performs no file, Git, provider, worker, store, process, network, clock, or credential operations and has no production call site. B4 owns path resolution, actual checkout/input observations, selected-item correspondence, and scope enforcement.
+`_decode_cycle_pins` performs no file, Git, provider, worker, store, process, network, clock, or credential operations and is used by the explicit bounded branch described below. B4 owns path resolution, actual checkout/input observations, selected-item correspondence, and scope enforcement.
 
 ## Receipt v1
 
@@ -37,7 +37,7 @@ Each event has schema version `1`, kind `atlas-local-supervisor-event`, and an e
 
 `effects` has exactly `claim`, `launch`, and `result`; each has exactly Boolean `attempted` and `ack` from `not_attempted`, `pending`, `acknowledged`, or `unknown`. `not_attempted` requires false, `acknowledged` and `unknown` require true, and `pending` requires false because it records pre-call intent. Hash results and claim keys are lowercase SHA-256 or null. Controller reason and terminal outcome use the exact receipt schema enums; `unresolved` is Boolean.
 
-The first event has sequence zero and null prior acknowledgment. Each later sequence increments by one and its prior acknowledgment equals the preceding sequence. Queue identity, cycle ID, initialization acknowledgment, pins digest, admitted fingerprints, and limits remain identical. Elapsed time and every counter are monotone. These are data-integrity checks only: the decoder does not validate event transition order, infer whether an effect occurred, or decide whether acknowledgment, closure, or restart is safe. It performs no file, Git, clock, provider, worker, store, process, network, or credential operation and has no production call site; those lifecycle decisions belong to B3.
+The first event has sequence zero and null prior acknowledgment. Each later sequence increments by one and its prior acknowledgment equals the preceding sequence. Queue identity, cycle ID, initialization acknowledgment, pins digest, admitted fingerprints, and limits remain identical. Elapsed time and every counter are monotone. These are data-integrity checks only: the decoder does not validate event transition order, infer whether an effect occurred, or decide whether acknowledgment, closure, or restart is safe. It performs no file, Git, clock, provider, worker, store, process, network, or credential operation; B3 owns those lifecycle decisions and B5 supplies the explicit bounded caller.
 
 ## Durable journal lifecycle
 
@@ -69,7 +69,7 @@ Each append writes one canonical JSON line, flushes it and syncs the receipt. Ex
 
 `close(final_patch)` accepts a settled terminal patch once, appends and syncs terminal, then appends and syncs closed with the identical adapter fields except event. Only after both acknowledgments does it return `(queue_key, cycle_id, sha256(exact_closed_line_including_LF))` and place that digest in `acknowledged_closures[(queue_key, cycle_id)]`. Failure issues no witness. The journal does not change final elapsed, counters, assessment or accepted progress. `release()` closes owned descriptors and releases its lock without appending repairs, deleting receipts, requeueing work or signaling a PID.
 
-A later cycle in the same process may use its still-held closure map. A new process starts with an empty map and refuses even a well-formed closed receipt: readable bytes cannot prove that the previous process observed the last sync return. Truncated, malformed, unclosed or mismatched history also refuses. Restart recovery remains a separate owner-reviewed action with no implementation here. This journal stays private and has no production caller; local synthetic filesystem tests establish source behavior, not live admission, inference, queue-store crash durability or hostile-writer isolation.
+A later cycle in the same process may use its still-held closure map. A new process starts with an empty map and refuses even a well-formed closed receipt: readable bytes cannot prove that the previous process observed the last sync return. Truncated, malformed, unclosed or mismatched history also refuses. Restart recovery remains a separate owner-reviewed action with no implementation here. The explicit bounded branch uses this private journal; local synthetic filesystem tests establish source behavior, not live admission, inference, queue-store crash durability or hostile-writer isolation.
 
 
 ## Private input guard
@@ -86,7 +86,7 @@ Before reading any template content, the guard checks the complete immediate JSO
 
 `_cycle_guard_selectors` derives the worker's config, template source, optional registry, and agent root from these declarations. There must be exactly one command config and at most one registry. Actual registry resolution takes precedence over local Markdown fallback. A nonempty registry source must already be an absolute declared instruction path; relative sources and unresolved URIs refuse. Registry-shadowed Markdown references do not choose a local root. Unresolved relative file references must have exactly one common root obtained from complete suffix matches against declared instruction paths. Absolute fallback references must be declared individually; when they are the only local fallbacks, the canonical queue parent is the required non-null resolver sentinel. It grants no permission to read other files in that directory. With no local fallback, the derived root is null.
 
-Instruction contents are read only after selector admission, and the guard then exercises the unchanged resolver against the admitted files. Future B5 composition must use the same derivation and reject conflicting CLI selectors before constructing the worker. No B5 production entry is enabled by this source unit.
+Instruction contents are read only after selector admission, and the guard then exercises the unchanged resolver against the admitted files. The bounded composition uses this same derivation and rejects conflicting CLI selectors before constructing the worker.
 
 ### Git state and immutable queue inputs
 
@@ -104,8 +104,39 @@ After entry, the only initially undeclared resume read is exactly `<queue parent
 
 Every invocation may move the artifact to a new UUID directory while the resumed logical run ID stays fixed. The directory UUID is therefore not compared to the persistent run-ID suffix. The canonical worker constructs its artifact paths under its assigned root; actual artifact preparation, result application and provider rollup recording are tested with temporary files and no process/model invocation.
 
-B5 remains responsible for generating and separately holding the cycle ID, checking that held identity before every callback, and initializing the exact jobs root exclusively under the journal lock after opened and before the first readiness observation. Direct guard calls consume trusted caller inputs; they do not authenticate a caller-supplied cycle as platform authority. This guard does not initialize a jobs root, claim work, launch a process, record results, repair receipts, recover a prior cycle or signal a PID.
+The bounded composition is responsible for generating and separately holding the cycle ID, checking that held identity before every callback, and initializing the exact jobs root exclusively under the journal lock after opened and before the first readiness observation. Direct guard calls consume trusted caller inputs; they do not authenticate a caller-supplied cycle as platform authority. This guard does not initialize a jobs root, claim work, launch a process, record results, repair receipts, recover a prior cycle or signal a PID.
 
 If a post-worker check detects source, input, HEAD or scope drift, its frame supplies no replacement trust. The accepted adapter retains the original held expectation and exact original result for one settlement attempt, records the separate drift assessment, and stops. The observations detect accidental drift under cooperative ownership; they do not provide atomic isolation against a hostile concurrent writer or strengthen the existing queue store's crash durability.
 
-Focused tests use temporary local Git repositories, the actual five-role template, accepted resolver and workflow artifact functions, and real local provider/journal composition. They cover fresh and declared resume entry, five moving invocation paths through pending goal, passing goal and evidence rollup, complete-baseline skipping, all guard checkpoints, raw pins/read-set drift, selector ambiguity, scope/HEAD changes and ownership-before-read refusals. These source controls do not establish live inference admission, native Atlas retention, or the still-pending B5 constructor/closure gate.
+Focused tests use temporary local Git repositories, the actual five-role template, accepted resolver and workflow artifact functions, and real local provider/journal composition. They cover fresh and declared resume entry, five moving invocation paths through pending goal, passing goal and evidence rollup, complete-baseline skipping, all guard checkpoints, raw pins/read-set drift, selector ambiguity, scope/HEAD changes and ownership-before-read refusals. These source controls do not establish live inference admission or native Atlas retention. The bounded constructor and closure composition are described and tested below.
+
+
+## Explicit bounded entry
+
+`atlas-agent-orchestrator --atlas-bounded` composes one finite local cycle. The branch runs immediately after argument parsing and returns before legacy queue, remote, daemon, triage or publication startup. Ordinary invocations keep their existing behavior. Every bound and input below is mandatory, including `--atlas-role-max` even when its value is the legacy default 100:
+
+```bash
+./atlas-agent-orchestrator --atlas-bounded \
+  --atlas-work-items /absolute/queue.json \
+  --atlas-role-command-config /absolute/commands.json \
+  --atlas-cycle-pins /absolute/pins.json \
+  --atlas-max-steps 5 --atlas-max-claims 5 --atlas-max-roles 5 \
+  --atlas-role-max 1 --atlas-cycle-seconds 120 \
+  --atlas-worker-timeout-seconds 30 \
+  --atlas-worker-termination-grace-seconds 1 \
+  --atlas-stop-file /absolute/existing-parent/stop
+```
+
+`--once` is optional. Optional `--team-templates`, `--agent-registry` and `--agent-root` must exactly equal the selectors derived from declared files; they cannot select extra inputs. Both `--option value` and `--option=value` work. Duplicate, abbreviated, missing or non-whitelisted options refuse in bounded mode, even when an explicitly supplied forbidden option equals its legacy default. Bounded-only options without bounded mode also refuse, including argparse abbreviations. Raw commands, daemon/sleep, dry-run, remote, triage, deployment and publication options cannot enter this branch.
+
+The pinned runtime checkout must contain the actual executing canonical `templates/local-automation-runtime/atlas-agent-orchestrator`, canonical role runner and imported runtime helpers. A copied or renamed driver and mismatched helper roots refuse. The existing input guard checks that checkout's pinned HEAD and clean runtime implementation files. Every admitted work item must have an explicit, ordinarily qualified `local_execution_v1` contract for all selected roles; missing, null, malformed or blocked contracts cannot fall back to ambient model settings. This does not promote an ordinary work item to the supervisor's exact reviewed Sol route.
+
+The entry takes its monotonic clock anchor before pins and source preflight. All later work charges that same clock. One internal UUID binds the adapter, journal and frozen guard context. Its jobs root is exactly `<queue parent>/.atlas-supervisor/<queue hash>/<cycle>.jobs`; no option, environment value or pins field can supply another cycle or root. The bound guard compares the original cycle, queue and pins identities before each observation. It creates the root exclusively at the first `before_step` callback, after the journal has acknowledged opened under its OS lock and before readiness or claim. It syncs the new directory and its parent, then checks the same directory identity at later callbacks. A lock loser creates no jobs orphan. Collision, replacement or initialization failure refuses without adoption, deletion or retry.
+
+The factory constructs only the canonical `LocalCommandOperationWorker` with the pinned command config, derived selectors, exact reducer allowance, owned root and explicit timeout/grace. The adapter supplies its existing cancellation token. The canonical worker creates workflow artifacts inside that root; the unchanged provider records its exact result and reads the corresponding owned rollup. A later invocation may move the artifact path while retaining the logical run ID. No wrapper changes the returned result or grants authority from a returned path.
+
+SIGINT and SIGTERM only latch cancellation, and every successfully replaced handler is restored on every exit, including partial installation failure. A present stop-file name latches stop without reading its contents or following its target. A missing name means continue only when its canonical existing parent can be opened and inspected; missing, linked or unreadable parents and inspection errors latch refusal. Deadlines prevent another launch but do not promise a hard total return time: an owned worker may still require termination and an already-held result still requires one settlement attempt. Errors and lost acknowledgments retain uncertainty; they do not trigger replay or recovery.
+
+The command prints the adapter's finite JSON outcome. A resolved completion, budget stop or cancellation can exit zero; an input refusal, blocked/failed result or unresolved outcome exits two. A new CLI process has an empty closure map and refuses prior receipt history, including apparently closed bytes. There is no restart recovery, force, cleanup or requeue option.
+
+Synthetic source tests exercise the actual provider/store, guard, journal, worker artifact/resume/rollup functions and worker process supervision. Their controlled finite Python role fixtures replace only the inference launch; temporary source-location seams bind their clean fixture checkouts. Those tests do not establish live model execution, network/database admission, hostile-writer isolation, native retention or stronger queue-store crash durability. Actual model CLI inference has not been run for this change.

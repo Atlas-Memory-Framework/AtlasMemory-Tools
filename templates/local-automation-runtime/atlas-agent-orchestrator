@@ -3209,6 +3209,213 @@ def process_once(args: argparse.Namespace) -> int:
     return processed
 
 
+def _bounded_cli_selectors(pins: dict, frozen: dict) -> dict:
+    """Reuse B4's admitted read/selection seams for canonical worker arguments."""
+    import atlas_workflows
+    source = pins["template_source"]
+    if source["mode"] == "directory":
+        _cycle_guard_directory(source["path"])
+        candidates = sorted(str(Path(source["path"]) / name) for name in os.listdir(source["path"]) if name.endswith(".json"))
+    else:
+        candidates = [source["path"]]
+    registries = [row for row in pins["inputs"] if row["kind"] == "registry"]
+    if candidates != source["candidates"] or len(registries) > 1:
+        raise ValueError("bounded selector membership or cardinality changed")
+    for path in candidates:
+        os.close(_cycle_guard_open(path))
+    declarations = {row["path"]: row for row in pins["inputs"]}
+    def read(path):
+        if path not in declarations:
+            raise ValueError("undeclared bounded selector")
+        raw = _cycle_guard_read(path)
+        if hashlib.sha256(raw).hexdigest() != declarations[path]["sha256"]:
+            raise ValueError("bounded selector digest changed")
+        return _cycle_guard_json(raw)
+    templates = [atlas_workflows.TeamTemplate.from_dict(read(path)) for path in candidates]
+    if any(template.validate() for template in templates):
+        raise ValueError("invalid bounded template")
+    registry = atlas_workflows.AgentRegistry.from_dict(read(registries[0]["path"])) if registries else None
+    selected = []
+    for source_id in pins["admitted_item_ids"]:
+        immutable = frozen["source_snapshot"]["immutable_inputs"][source_id]
+        item = {"id": source_id, "scheduler": immutable["scheduling"]}
+        template = atlas_workflows.select_team_template_for_work_item(templates, item)
+        if template is None or template.id != frozen["source_snapshot"]["expected_static"][source_id]["template_id"]:
+            raise ValueError("bounded selected template changed")
+        selected.append(template)
+    return _cycle_guard_selectors(pins, selected, registry)
+
+
+class _BoundedCliCancellation:
+    def __init__(self, stop_file: str):
+        self.stop_file, self.latched, self.error = stop_file, False, None
+
+    def signal(self, signum, frame):
+        self.latched = True
+
+    def is_set(self) -> bool:
+        if self.error is not None:
+            raise self.error
+        if self.latched:
+            return True
+        try:
+            parent = str(Path(self.stop_file).parent)
+            fd = (os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW) if parent == "/"
+                  else _cycle_guard_open(parent, directory=True))
+            try:
+                os.listdir(fd)  # Absence is trusted only under an inspectable parent.
+                try:
+                    os.stat(Path(self.stop_file).name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    return False
+                self.latched = True
+                return True
+            finally:
+                os.close(fd)
+        except Exception as exc:
+            self.error = exc
+            raise
+
+
+def _bounded_cli_jobs(root: Path, identity=None):
+    """Initialize once under the journal lock, then verify the same directory."""
+    if identity is None:
+        parent = _cycle_guard_open(str(root.parent), directory=True)
+        try:
+            os.mkdir(root.name, mode=0o700, dir_fd=parent)
+            child = os.open(root.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            try:
+                os.fsync(child)
+                os.fsync(parent)
+                value = os.fstat(child)
+                return value.st_dev, value.st_ino
+            finally:
+                os.close(child)
+        finally:
+            os.close(parent)
+    child = _cycle_guard_open(str(root), directory=True)
+    try:
+        value = os.fstat(child)
+        if (value.st_dev, value.st_ino) != identity:
+            raise ValueError("bounded jobs root changed")
+        return identity
+    finally:
+        os.close(child)
+
+
+def _bounded_cli_runtime() -> Path:
+    runtime = Path(__file__).resolve().parent
+    if (Path(__file__).resolve() != runtime / "atlas-agent-orchestrator"
+        or runtime != Path(common.RUNTIME_DIR).resolve() or runtime != Path(atlas_work_items.__file__).resolve().parent):
+        raise ValueError("bounded runtime modules have different source roots")
+    return runtime
+
+
+def _run_bounded_cli(args: argparse.Namespace, argv: list[str]) -> dict:
+    """Compose exactly one local finite cycle without entering legacy startup."""
+    import signal
+    import uuid
+    entry = time.monotonic()
+    if type(entry) not in (int, float) or not math.isfinite(entry):
+        raise ValueError("invalid bounded entry clock")
+    mandatory = {"--atlas-bounded", "--atlas-work-items", "--atlas-role-command-config", "--atlas-cycle-pins",
+        "--atlas-max-steps", "--atlas-max-claims", "--atlas-max-roles", "--atlas-role-max", "--atlas-cycle-seconds",
+        "--atlas-worker-timeout-seconds", "--atlas-worker-termination-grace-seconds", "--atlas-stop-file"}
+    options = [token.split("=", 1)[0] for token in argv if token.startswith("--")]
+    allowed = mandatory | {"--once", "--team-templates", "--agent-registry", "--agent-root"}
+    if not mandatory.issubset(options) or len(options) != len(set(options)) or set(options) - allowed:
+        raise ValueError("bounded mode requires explicit unique options and forbids legacy/mixed modes")
+    limits = {"max_steps": args.atlas_max_steps, "max_claims": args.atlas_max_claims, "max_roles": args.atlas_max_roles,
+        "role_max": args.atlas_role_max, "cycle_seconds": args.atlas_cycle_seconds,
+        "worker_timeout_seconds": args.atlas_worker_timeout_seconds,
+        "worker_termination_grace_seconds": args.atlas_worker_termination_grace_seconds, "stop_file": args.atlas_stop_file}
+    _bounded_budget_reduce({key: limits[key] for key in ("max_steps", "max_claims", "max_roles", "role_max", "cycle_seconds")},
+        {"steps": 0, "claims_reserved": 0, "roles_reserved": 0, "cancelled": False, "cancel_reason": None},
+        {"kind": "check", "elapsed_seconds": 0, "stop_requested": False})
+    for key in ("worker_timeout_seconds", "worker_termination_grace_seconds"):
+        value = limits[key]
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0 or (key == "worker_timeout_seconds" and value == 0):
+            raise ValueError("invalid explicit worker duration")
+    for path in (args.atlas_work_items, args.atlas_role_command_config, args.atlas_cycle_pins, args.atlas_stop_file):
+        _cycle_guard_path(path)
+    cancellation = _BoundedCliCancellation(args.atlas_stop_file)
+    prior_handlers = {}
+    try:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous = signal.getsignal(signum)
+            signal.signal(signum, cancellation.signal)
+            prior_handlers[signum] = previous
+        raw = _cycle_guard_read(args.atlas_cycle_pins)
+        pins = _decode_cycle_pins(raw)
+        if pins["queue_path"] != args.atlas_work_items:
+            raise ValueError("bounded queue differs from pins")
+        runtime = _bounded_cli_runtime()
+        if pins["runtime"]["checkout_path"] != str(runtime.parent.parent):
+            raise ValueError("pins do not bind the executing runtime checkout")
+        declared_configs = [row["path"] for row in pins["inputs"] if row["kind"] == "role_command_config"]
+        if declared_configs != [args.atlas_role_command_config]:
+            raise ValueError("bounded command config differs from declaration")
+        cycle = uuid.uuid4().hex
+        if type(cycle) is not str or re.fullmatch("[0-9a-f]{32}", cycle) is None:
+            raise ValueError("invalid internally generated cycle")
+        queue, pins_path, raw_digest = pins["queue_path"], args.atlas_cycle_pins, hashlib.sha256(raw).hexdigest()
+        queue_key = hashlib.sha256(queue.encode("utf-8")).hexdigest()
+        jobs = Path(queue).parent / ".atlas-supervisor" / queue_key / (cycle + ".jobs")
+        progress = {}
+        frozen = {"pins_path": pins_path, "pins_raw_sha256": raw_digest, "cycle_id": cycle,
+            "source_snapshot": None, "progress_by_item": progress}
+        inputs = {"queue_path": queue, "pins_path": pins_path, "pins_raw_sha256": raw_digest, "cycle_id": cycle,
+            "entry_monotonic": entry, "limits": limits, "admitted_item_ids": list(pins["admitted_item_ids"]),
+            "progress_by_item": progress}
+        journal = _CycleJournal(queue, pins, raw_digest, limits, cycle_id=cycle, acknowledged_closures={})
+        store = atlas_work_items.AtlasWorkItemStore(queue)
+        provider = atlas_work_items.AtlasWorkItemOperationProvider(store)
+        selectors, jobs_identity = None, None
+        def guard(checkpoint, operation):
+            nonlocal selectors, jobs_identity
+            if (frozen.get("cycle_id") != cycle or inputs.get("cycle_id") != cycle or inputs.get("queue_path") != queue
+                or pins.get("queue_path") != queue or inputs.get("pins_path") != pins_path
+                or inputs.get("pins_raw_sha256") != raw_digest or frozen.get("pins_path") != pins_path
+                or frozen.get("pins_raw_sha256") != raw_digest):
+                return {"changed": True, "reason": "input_changed", "head_changed": False, "trusted_expectation": None}
+            if checkpoint == "before_step" or jobs_identity is not None:
+                jobs_identity = _bounded_cli_jobs(jobs, jobs_identity)
+            frame = _observe_cycle_inputs(pins, frozen, checkpoint, operation)
+            if checkpoint == "entry" and not frame["changed"]:
+                import atlas_local_sizing
+                for source_id in pins["admitted_item_ids"]:
+                    context = frozen["source_snapshot"]["immutable_inputs"][source_id]["context"]
+                    expected = frozen["source_snapshot"]["expected_static"][source_id]
+                    if type(context.get("local_execution_v1")) is not dict or atlas_local_sizing.qualify(context,
+                        [{"role_id": role["role_id"], "goal_gate": role["goal_gate"]} for role in expected["roles"]])["status"] != "qualified":
+                        raise ValueError("bounded work requires qualified explicit local model routing")
+                selectors = _bounded_cli_selectors(pins, frozen)
+                for argument, selected in ((args.team_templates, selectors["templates_dir"]),
+                    (args.agent_registry, selectors["agent_registry_path"]), (args.agent_root, selectors["agent_root"])):
+                    if argument is not None:
+                        _cycle_guard_path(argument)
+                        if argument != selected:
+                            raise ValueError("bounded selector conflicts with pinned derivation")
+            return frame
+        def worker_factory(allowance):
+            return atlas_work_items.LocalCommandOperationWorker(
+                [str(runtime / "atlas-agent-role-runner"), "--command-config", selectors["command_config"],
+                 "--max-roles", str(allowance)], jobs_dir=jobs, templates_dir=selectors["templates_dir"],
+                agent_registry_path=selectors["agent_registry_path"], agent_root=selectors["agent_root"],
+                timeout_seconds=limits["worker_timeout_seconds"], termination_grace_seconds=limits["worker_termination_grace_seconds"])
+        return _run_bounded_cycle(inputs, provider=provider, worker_factory=worker_factory, monotonic=time.monotonic,
+            cancellation=cancellation, journal=journal, guard=guard)
+    finally:
+        errors = []
+        for signum, handler in prior_handlers.items():
+            try:
+                signal.signal(signum, handler)
+            except Exception as exc:
+                errors.append(exc)
+        if errors:
+            raise errors[0]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--once", action="store_true")
@@ -3336,7 +3543,31 @@ def main() -> None:
         action="store_true",
         help="Post the triage Teams payload with local TEAMS_WEBHOOK_URL when configured.",
     )
-    args = parser.parse_args()
+    parser.add_argument("--atlas-bounded", action="store_true", help="Run one explicitly bounded, pinned local cycle.")
+    parser.add_argument("--atlas-cycle-pins")
+    parser.add_argument("--atlas-max-steps", type=int)
+    parser.add_argument("--atlas-max-claims", type=int)
+    parser.add_argument("--atlas-max-roles", type=int)
+    parser.add_argument("--atlas-cycle-seconds", type=float)
+    parser.add_argument("--atlas-worker-timeout-seconds", type=float)
+    parser.add_argument("--atlas-worker-termination-grace-seconds", type=float)
+    parser.add_argument("--atlas-stop-file")
+    import sys
+    argv = sys.argv[1:]
+    args = parser.parse_args(argv)
+    if args.atlas_bounded:
+        try:
+            result = _run_bounded_cli(args, argv)
+        except (ValueError, OSError, RuntimeError) as exc:
+            parser.exit(2, "Bounded supervisor refused: " + str(exc) + "\n")
+        print(json.dumps(result, sort_keys=True, allow_nan=False), flush=True)
+        if result["unresolved"] or result["terminal_outcome"] in {"blocked", "failed", "input_changed"}:
+            raise SystemExit(2)
+        return
+    bounded_only = {"--atlas-cycle-pins", "--atlas-max-steps", "--atlas-max-claims", "--atlas-max-roles",
+        "--atlas-cycle-seconds", "--atlas-worker-timeout-seconds", "--atlas-worker-termination-grace-seconds", "--atlas-stop-file"}
+    if any(getattr(args, option[2:].replace("-", "_")) is not None for option in bounded_only):
+        parser.error("bounded-only options require --atlas-bounded")
 
     if not args.once and not args.daemon:
         args.once = True

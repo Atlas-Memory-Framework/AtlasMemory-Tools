@@ -1330,6 +1330,11 @@ class CycleAdapterTests(unittest.TestCase):
             if isinstance(node, ast.FunctionDef) and node.name in {"main", "process_once", "process_atlas_work_items_once"}:
                 self.assertFalse(any(isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
                     and call.func.id == "_run_bounded_cycle" for call in ast.walk(node)))
+        main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        branch = next(node for node in main.body if isinstance(node, ast.If) and ast.unparse(node.test) == "args.atlas_bounded")
+        self.assertEqual(sum(isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+            and call.func.id == "_run_bounded_cli" for call in ast.walk(branch)), 1)
+        self.assertTrue(any(isinstance(node, ast.Return) for node in branch.body))
 
 
 class CycleJournalTests(unittest.TestCase):
@@ -2667,6 +2672,487 @@ class InputGuardTests(unittest.TestCase):
         f.extra_inputs.append(("team_template", extra)); f.pins["template_source"]["candidates"] = sorted([str(f.template_path), str(extra)])
         f.repin(); self.healthy(f.observe()); extra.write_text(extra.read_text() + "\nchanged")
         self.refused(f, "before_step")
+
+class BoundedCliTests(unittest.TestCase):
+    """Real composition; only the source-location and inference launch are synthetic."""
+    def fixture(self):
+        f = InputGuardFixture(self)
+        f.item["metadata"]["local_execution_v1"] = {
+            "policy_id": "local-luna-unit-v1", "role_purposes": {"implementation": "implementation",
+                "test-runner": "validation", "code-review": "review", "semantic-alignment": "goal-review", "evidence-rollup": "review"},
+            "changed_interfaces": ["Synthetic scoped file"], "unresolved_questions": [], "complexity_flags": []}
+        f.write_queue(); f.repin()
+        return f
+
+    def argv(self, f, **changes):
+        values = {"atlas-work-items": str(f.queue), "atlas-role-command-config": str(f.config),
+            "atlas-cycle-pins": str(f.pins_path), "atlas-max-steps": 8, "atlas-max-claims": 8,
+            "atlas-max-roles": 8, "atlas-role-max": 1, "atlas-cycle-seconds": 120,
+            "atlas-worker-timeout-seconds": 10, "atlas-worker-termination-grace-seconds": 0.2,
+            "atlas-stop-file": str(f.root / "stop")}
+        values.update(changes)
+        return ["--atlas-bounded"] + ["--" + key + "=" + str(value) for key, value in values.items() if value is not None]
+
+    def invoke(self, argv):
+        from unittest.mock import patch
+        import contextlib, io
+        output, error = io.StringIO(), io.StringIO()
+        code = 0
+        with patch.object(sys, "argv", ["atlas-agent-orchestrator", *argv]), contextlib.redirect_stdout(output), contextlib.redirect_stderr(error):
+            try:
+                orchestrator.main()
+            except SystemExit as exc:
+                code = exc.code
+        text = output.getvalue().strip()
+        return code, json.loads(text) if text.startswith("{") else None, error.getvalue()
+
+    def run_fixture(self, f, *, argv=None, verdict="pass", hook=None, **patches):
+        from unittest.mock import patch
+        from contextlib import ExitStack
+        import subprocess
+        original_popen = subprocess.Popen
+        worker_class = orchestrator.atlas_work_items.LocalCommandOperationWorker
+        original_init = worker_class.__init__
+        constructions, launches, reads = [], [], []
+        fake_runtime = f.runtime / "templates/local-automation-runtime"
+        producer = '''import os,sys,json
+sys.path.insert(0,sys.argv[1])
+import atlas_local_sizing
+rows=json.load(open(os.environ['ATLAS_TEAM_ROLE_TASKS_FILE']))
+tasks=rows['tasks'] if isinstance(rows,dict) else rows
+complete={t['role_id'] for t in tasks if t.get('status')=='complete' and not t.get('missing_outputs')}
+results=[]
+for task in tasks:
+ if task['role_id'] in complete or not set(task.get('consumes',[])).issubset(complete): continue
+ atlas_local_sizing.assignment_for_task(task)
+ review={'verdict':sys.argv[3], 'reason':'Inspected the scoped implementation and substantive verification against its goal.', 'evidence':['Focused synthetic verification satisfies the acceptance contract.']} if task.get('goal_gate') else None
+ result={'role_id':task['role_id'],'status':'complete','outputs':{key:'Substantive synthetic '+key for key in task['must_produce']},'evidence':['Finite Python role fixture completed.'],'goal_review':review}
+ results.append(result);complete.add(task['role_id'])
+ if len(results)>=int(sys.argv[2]) or review and review['verdict']!='pass':break
+json.dump(results,open(os.environ['ATLAS_TEAM_ROLE_RESULTS_FILE'],'w'))
+'''
+        def init(worker, command, **kwargs):
+            constructions.append((command, dict(kwargs)))
+            return original_init(worker, command, **kwargs)
+        def popen(command, *args, **kwargs):
+            if isinstance(command, list) and command and command[0] == str(fake_runtime / "atlas-agent-role-runner"):
+                launches.append((list(command), dict(kwargs)))
+                if hook:
+                    hook(len(launches), kwargs)
+                command = [sys.executable, "-B", "-c", producer, str(ROOT), command[4], verdict]
+            return original_popen(command, *args, **kwargs)
+        original_read = Path.read_text
+        def read(path, *args, **kwargs):
+            if path.name in {"team-rollup.md", "team-run.json"}:
+                reads.append(str(path))
+            return original_read(path, *args, **kwargs)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(orchestrator, "_bounded_cli_runtime", return_value=fake_runtime))
+            stack.enter_context(patch.object(orchestrator.atlas_work_items, "__file__", str(fake_runtime / "atlas_work_items.py")))
+            stack.enter_context(patch.object(worker_class, "__init__", init))
+            stack.enter_context(patch.object(subprocess, "Popen", popen))
+            stack.enter_context(patch.object(Path, "read_text", read))
+            for name in ("process_once", "process_atlas_work_items_once", "target_repos"):
+                stack.enter_context(patch.object(orchestrator, name, side_effect=AssertionError("forbidden legacy " + name)))
+            for name in ("read_config", "jobs_dir"):
+                stack.enter_context(patch.object(orchestrator.common, name, side_effect=AssertionError("forbidden ambient " + name)))
+            for name, value in patches.items():
+                stack.enter_context(patch.object(orchestrator, name, value))
+            result = self.invoke(argv or self.argv(f))
+        return result, constructions, launches, reads
+
+    def test_bounded_cli_five_staged_roles_canonical_factory_and_moving_artifacts(self):
+        f = self.fixture()
+        (code, result, error), factories, launches, reads = self.run_fixture(f)
+        self.assertEqual(code, 0, (result, error))
+        self.assertEqual(result["terminal_outcome"], "completed")
+        self.assertEqual(len(launches), 5)
+        self.assertEqual(len(factories), 5)
+        f.reload(); self.assertEqual(f.item["status"], "done")
+        paths = [kwargs["env"]["ATLAS_TEAM_RUN_FILE"] for command, kwargs in launches]
+        self.assertEqual(len(set(paths)), 5)
+        artifacts = [json.loads(Path(path).read_text()) for path in paths]
+        self.assertEqual(len({run["id"] for run in artifacts}), 1)
+        self.assertEqual([len(run["role_results"]) for run in artifacts], [1, 2, 3, 4, 5])
+        self.assertNotIn("semantic-alignment", artifacts[2]["role_results"])
+        self.assertEqual(artifacts[3]["role_results"]["semantic-alignment"]["goal_review"]["verdict"], "pass")
+        self.assertNotIn("evidence-rollup", artifacts[3]["role_results"])
+        roots = {str(Path(path).parent.parent) for path in paths}
+        self.assertEqual(len(roots), 1)
+        jobs = Path(next(iter(roots)))
+        self.assertRegex(jobs.name, r"^[0-9a-f]{32}\.jobs$")
+        for command, kwargs in factories:
+            self.assertEqual(command, [str(f.runtime / "templates/local-automation-runtime/atlas-agent-role-runner"), "--command-config", str(f.config), "--max-roles", "1"])
+            self.assertEqual(kwargs, {"jobs_dir": jobs, "templates_dir": str(f.templates), "agent_registry_path": str(f.registry),
+                "agent_root": str(f.agent_root), "timeout_seconds": 10.0, "termination_grace_seconds": 0.2})
+        self.assertTrue(any(Path(path).name == "team-rollup.md" for path in reads))
+        self.assertTrue(all(Path(path).is_relative_to(jobs) for path in reads))
+        receipt = next(jobs.parent.glob("*.jsonl"))
+        events = orchestrator._decode_cycle_receipt(receipt.read_bytes())
+        self.assertEqual({event["cycle_id"] for event in events}, {jobs.stem})
+        self.assertEqual(events[-1]["event"], "closed")
+        self.assertEqual(result["counters"]["observed_completed_roles"], 5)
+
+    def test_bounded_cli_required_options_duplicates_equal_and_forbidden_mixes(self):
+        from unittest.mock import patch
+        f = self.fixture(); base = self.argv(f)
+        with patch.object(orchestrator, "_cycle_guard_read", side_effect=AssertionError("must refuse before reads")), patch.object(orchestrator, "process_once", side_effect=AssertionError("legacy")):
+            for index in range(len(base)):
+                with self.subTest(missing=base[index]):
+                    code, result, error = self.invoke(base[:index] + base[index + 1:])
+                    self.assertEqual(code, 2); self.assertIsNone(result)
+            for option in ["--daemon", "--publish", "--dry-run", "--atlas-work-item-command=", "--sleep-seconds=60", "--limit=20", "--repos-file=", "--triage-needs-human", "--dispatch-deploy-candidates", "--auto-queue-max=1", "--no-write-scope-locks", "--atlas-role-max=1", "--atlas-max-st=1"]:
+                with self.subTest(option=option):
+                    self.assertEqual(self.invoke(base + [option])[0], 2)
+
+    def test_bounded_cli_abbreviations_without_mode_refuse_and_legacy_stays_ordinary(self):
+        from unittest.mock import patch
+        for option in ["--atlas-cycle-pin=/tmp/x", "--atlas-max-st=1", "--atlas-max-cl=1", "--atlas-max-ro=1", "--atlas-cycle-sec=1", "--atlas-worker-timeout-sec=1", "--atlas-worker-termination-grace-sec=0", "--atlas-stop-fil=/tmp/x"]:
+            with self.subTest(option=option), patch.object(orchestrator, "process_once", side_effect=AssertionError("legacy reached")):
+                self.assertEqual(self.invoke(["--once", option])[0], 2)
+        with patch.object(orchestrator, "process_once", return_value=0) as legacy:
+            self.assertEqual(self.invoke(["--once"])[0], 0); legacy.assert_called_once()
+
+    def test_bounded_cli_numeric_and_path_domains(self):
+        f = self.fixture()
+        for key, value in [("atlas-max-steps", 0), ("atlas-max-claims", -1), ("atlas-max-roles", "1.5"), ("atlas-role-max", 101),
+            ("atlas-cycle-seconds", "nan"), ("atlas-cycle-seconds", "inf"), ("atlas-worker-timeout-seconds", 0),
+            ("atlas-worker-termination-grace-seconds", -1), ("atlas-work-items", "relative.json"), ("atlas-stop-file", str(f.root / ".." / "stop"))]:
+            with self.subTest(key=key, value=value):
+                (code, result, error), factories, launches, _ = self.run_fixture(f, argv=self.argv(f, **{key: value}))
+                self.assertEqual(code, 2, (result, error)); self.assertFalse(launches); self.assertFalse(factories)
+
+    def test_bounded_cli_explicit_qualified_routing_required_before_claim(self):
+        for contract in ["missing", None, [], {}, {"policy_id": "wrong"}]:
+            with self.subTest(contract=contract):
+                f = self.fixture()
+                if contract == "missing": f.item["metadata"].pop("local_execution_v1")
+                else: f.item["metadata"]["local_execution_v1"] = contract
+                f.write_queue(); f.repin()
+                (code, result, error), factories, launches, _ = self.run_fixture(f)
+                self.assertEqual(code, 2, (result, error)); self.assertFalse(factories); self.assertFalse(launches)
+                f.reload(); self.assertEqual(f.item["status"], "ready")
+
+    def test_bounded_cli_source_and_selectors_are_exact(self):
+        from unittest.mock import patch
+        f = self.fixture()
+        with patch.object(orchestrator, "_bounded_cli_runtime", return_value=ROOT):
+            code, result, error = self.invoke(self.argv(f))
+        self.assertEqual(code, 2); self.assertIn("executing runtime", error)
+        for key in ["team-templates", "agent-registry", "agent-root", "atlas-role-command-config", "atlas-work-items"]:
+            with self.subTest(key=key):
+                (code, result, error), factories, launches, _ = self.run_fixture(f, argv=self.argv(f, **{key: str(f.root / "wrong")}))
+                self.assertEqual(code, 2); self.assertFalse(factories); self.assertFalse(launches)
+
+    def test_bounded_cli_signal_restore_normal_preflight_partial_install(self):
+        from unittest.mock import patch
+        import signal
+        f = self.fixture(); original = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        self.run_fixture(f, argv=self.argv(f, **{"atlas-work-items": str(f.root / "wrong")}))
+        self.assertEqual({sig: signal.getsignal(sig) for sig in original}, original)
+        changes = []
+        def install(sig, handler):
+            changes.append((sig, handler))
+            if sig == signal.SIGTERM: raise RuntimeError("partial installation")
+        with patch.object(signal, "signal", install):
+            self.assertEqual(self.invoke(self.argv(f))[0], 2)
+        self.assertEqual(changes[-1], (signal.SIGINT, original[signal.SIGINT]))
+        token = orchestrator._BoundedCliCancellation(str(f.root / "stop"))
+        with patch.object(orchestrator, "_cycle_guard_open", side_effect=AssertionError("signal performed IO")):
+            token.signal(signal.SIGTERM, None); self.assertTrue(token.is_set())
+
+    def test_bounded_cli_stop_parent_errors_and_presence_latch(self):
+        from unittest.mock import patch
+        f = self.fixture(); token = orchestrator._BoundedCliCancellation(str(f.root / "stop"))
+        self.assertFalse(token.is_set()); (f.root / "stop").symlink_to(f.root / "missing")
+        self.assertTrue(token.is_set()); (f.root / "stop").unlink(); self.assertTrue(token.is_set())
+        for path in [f.root / "missing" / "stop", f.root / "alias" / "stop"]:
+            if path.parent.name == "alias": path.parent.symlink_to(f.inputs_root)
+            with self.subTest(path=path):
+                token = orchestrator._BoundedCliCancellation(str(path))
+                with self.assertRaises(OSError): token.is_set()
+                with patch.object(orchestrator, "_cycle_guard_open", side_effect=AssertionError("retried failed inspection")):
+                    with self.assertRaises(OSError): token.is_set()
+        (f.root / "stop").touch()
+        (code, result, _), factories, launches, _ = self.run_fixture(f)
+        self.assertEqual(result["terminal_outcome"], "cancelled"); self.assertFalse(factories); self.assertFalse(launches)
+
+    def test_bounded_cli_deadline_charges_preflight_and_restores_signals(self):
+        from unittest.mock import patch
+        f = self.fixture(); now = [0.0]; original = orchestrator._cycle_guard_read
+        def read(path):
+            now[0] += 200
+            return original(path)
+        with patch.object(orchestrator.time, "monotonic", lambda: now[0]):
+            (code, result, _), factories, launches, _ = self.run_fixture(f, _cycle_guard_read=read)
+        self.assertEqual(result["terminal_outcome"], "cancelled"); self.assertEqual(result["failure"], "deadline")
+        self.assertGreaterEqual(result["elapsed_seconds"], 200); self.assertFalse(factories); self.assertFalse(launches)
+
+    def test_bounded_cli_root_ack_before_readiness_and_failure_no_launch(self):
+        from unittest.mock import patch
+        original = orchestrator._bounded_cli_jobs
+        for failure in ["mkdir", "parent_open", "child_open", "child_fsync", "parent_fsync", "collision"]:
+            f = self.fixture(); seen = []
+            def initialize(root, identity=None):
+                if identity is None:
+                    receipt = next(root.parent.glob("*.jsonl"))
+                    self.assertEqual(orchestrator._decode_cycle_receipt(receipt.read_bytes())[-1]["event"], "opened")
+                    seen.append("opened")
+                    if failure == "collision": root.mkdir()
+                    import os
+                    if failure == "mkdir":
+                        with patch.object(orchestrator.os, "mkdir", side_effect=OSError("synthetic init fault")):
+                            return original(root, identity)
+                    if failure in {"parent_open", "child_open", "child_fsync", "parent_fsync"}:
+                        name = "open" if failure.endswith("open") else "fsync"
+                        actual = getattr(os, name); calls = [0]
+                        def fault(*args, **kwargs):
+                            calls[0] += 1
+                            hit = (failure == "parent_open" or failure == "child_open" and args[0] == root.name
+                                or failure == "child_fsync" and calls[0] == 1 or failure == "parent_fsync" and calls[0] == 2)
+                            if hit: raise OSError("synthetic init fault")
+                            return actual(*args, **kwargs)
+                        with patch.object(orchestrator.os, name, fault):
+                            return original(root, identity)
+                return original(root, identity)
+            with self.subTest(failure=failure):
+                (code, result, _), factories, launches, _ = self.run_fixture(f, _bounded_cli_jobs=initialize)
+                self.assertEqual(code, 2); self.assertEqual(seen, ["opened"]); self.assertFalse(factories); self.assertFalse(launches)
+                f.reload(); self.assertEqual(f.item["status"], "ready")
+
+    def test_bounded_cli_captured_cycle_refuses_mutation_before_next_observation(self):
+        original = orchestrator._observe_cycle_inputs
+        for value in [None, "wrong", "b" * 32, "missing"]:
+            f = self.fixture(); calls = []
+            def observe(pins, frozen, checkpoint, operation):
+                calls.append(checkpoint)
+                result = original(pins, frozen, checkpoint, operation)
+                if checkpoint == "entry":
+                    if value == "missing": frozen.pop("cycle_id")
+                    else: frozen["cycle_id"] = value
+                return result
+            with self.subTest(value=value):
+                (code, result, _), factories, launches, _ = self.run_fixture(f, _observe_cycle_inputs=observe)
+                self.assertEqual(code, 2); self.assertEqual(calls, ["entry"]); self.assertFalse(launches); self.assertFalse(factories)
+
+    def test_bounded_cli_failed_goal_stops_before_rollup(self):
+        f = self.fixture()
+        (code, result, _), _, launches, _ = self.run_fixture(f, verdict="fail")
+        self.assertEqual(code, 2); self.assertEqual(len(launches), 4)
+        f.reload(); self.assertNotEqual(f.item["status"], "done")
+        self.assertNotIn("evidence-rollup", f.item["result"]["evidence"]["completed_roles"])
+
+    def test_bounded_cli_declared_resume_and_prior_cycle_refusal(self):
+        f = self.fixture(); f.declared_resume()
+        (code, result, error), _, launches, _ = self.run_fixture(f)
+        self.assertEqual(code, 0, (result, error)); self.assertEqual(len(launches), 4)
+        f.reload(); self.assertEqual(f.item["workflow_runs"][-1]["team_run"]["run_id"], "preexisting-logical-run")
+        # A fresh invocation cannot reconstruct the previous process-held closure witness.
+        (code, result, _), _, launches, _ = self.run_fixture(f)
+        self.assertEqual(code, 2); self.assertFalse(launches)
+
+    def test_bounded_cli_two_real_providers_one_queue_single_claim(self):
+        from unittest.mock import patch
+        f = self.fixture(); provider_type = orchestrator.atlas_work_items.AtlasWorkItemOperationProvider
+        competitor = provider_type(orchestrator.atlas_work_items.AtlasWorkItemStore(f.queue), claimed_by="competing-owner")
+        stale = competitor.ready_operations()[0]
+        original = provider_type.claim; calls = []; competing = []
+        def claim(provider, operation):
+            if provider is not competitor and not competing:
+                competing.append(original(competitor, stale))
+            result = original(provider, operation); calls.append((provider, result)); return result
+        with patch.object(provider_type, "claim", claim):
+            (code, result, _), factories, launches, _ = self.run_fixture(f)
+        self.assertIsNotNone(competing[0]); self.assertEqual(len(calls), 1); self.assertIsNone(calls[0][1])
+        self.assertFalse(factories); self.assertFalse(launches)
+        self.assertEqual(result["counters"]["claims_reserved"], 1)
+        f.reload(); self.assertEqual(f.item["claim"]["claimed_by"], "competing-owner"); self.assertNotIn("result", f.item)
+
+    def test_bounded_cli_dependency_chain_and_new_item_exclusion(self):
+        f = self.fixture(); second = copy.deepcopy(f.item); second.update(id="work/second", operation_id="operation:second")
+        second["scheduler"]["depends_on"] = [f.source_id]
+        f.payload["work_items"].append(second); f.pins["admitted_item_ids"].append(second["id"])
+        f.write_queue(); f.repin()
+        def inject(count, kwargs):
+            if count == 1:
+                payload = json.loads(f.queue.read_text()); extra = copy.deepcopy(f.item)
+                extra.update(id="new/unadmitted", operation_id="new:operation")
+                payload["work_items"].append(extra); f.queue.write_text(json.dumps(payload))
+        (code, result, error), _, launches, _ = self.run_fixture(f,
+            argv=self.argv(f, **{"atlas-role-max": 5, "atlas-max-roles": 10}), hook=inject)
+        self.assertEqual(code, 0, (result, error)); self.assertEqual(len(launches), 2)
+        states = {item["id"]: item["status"] for item in json.loads(f.queue.read_text())["work_items"]}
+        self.assertEqual(states, {f.source_id: "done", second["id"]: "done", "new/unadmitted": "ready"})
+
+    def test_bounded_cli_real_controller_lock_loser_leaves_no_jobs_orphan(self):
+        import subprocess
+        f = self.fixture()
+        key = hashlib.sha256(str(f.queue).encode()).hexdigest(); state = f.queue.parent / ".atlas-supervisor" / key
+        state.mkdir(parents=True)
+        # A finite child holds the exact OS lock while the real bounded entry attempts it.
+        script = "import fcntl,sys; f=open(sys.argv[1],'a+b'); fcntl.flock(f,fcntl.LOCK_EX); print('held',flush=True); sys.stdin.readline()"
+        child = subprocess.Popen([sys.executable, "-c", script, str(state / "controller.lock")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(child.stdout.readline().strip(), "held")
+            (code, result, _), factories, launches, _ = self.run_fixture(f)
+            self.assertEqual(code, 2, result); self.assertFalse(factories); self.assertFalse(launches)
+            self.assertEqual(list(state.glob("*.jobs")), [])
+        finally:
+            child.communicate("release\n", timeout=5)
+        self.assertEqual(child.returncode, 0)
+
+    def test_bounded_cli_source_location_canonical_positive_and_copied_driver_refusal(self):
+        from unittest.mock import patch
+        original = orchestrator._bounded_cli_runtime
+        self.assertEqual(original(), ROOT)
+        f = self.fixture(); runtime = f.runtime / "templates/local-automation-runtime"
+        with patch.object(orchestrator, "__file__", str(runtime / "atlas-agent-orchestrator")), patch.object(orchestrator.common, "RUNTIME_DIR", runtime):
+            (code, result, error), _, launches, _ = self.run_fixture(f, _bounded_cli_runtime=original)
+        self.assertEqual(code, 0, (result, error)); self.assertEqual(len(launches), 5)
+        for driver in [f.root / "copied-driver.py", ROOT / "renamed-orchestrator"]:
+            with self.subTest(driver=driver), patch.object(orchestrator, "__file__", str(driver)):
+                with self.assertRaises(ValueError): original()
+
+    def test_bounded_cli_partial_final_allowance_and_explicit_selectors(self):
+        f = self.fixture()
+        argv = self.argv(f, **{"atlas-role-max": 2, "atlas-max-roles": 5, "team-templates": str(f.templates),
+            "agent-registry": str(f.registry), "agent-root": str(f.agent_root), "atlas-worker-termination-grace-seconds": 0})
+        (code, result, error), factories, launches, _ = self.run_fixture(f, argv=argv)
+        self.assertEqual(code, 0, (result, error)); self.assertEqual(len(launches), 3)
+        self.assertEqual([command[-1] for command, _ in factories], ["2", "2", "1"])
+        self.assertEqual(result["counters"]["roles_reserved"], 5)
+
+    def test_bounded_cli_raw_separated_options_and_explicit_default_role_max(self):
+        f = self.fixture(); argv = []
+        for option in self.argv(f, **{"atlas-role-max": 100, "atlas-max-roles": 5}):
+            argv.extend(option.split("=", 1))
+        (code, result, error), factories, launches, _ = self.run_fixture(f, argv=argv)
+        self.assertEqual(code, 0, (result, error)); self.assertEqual(len(launches), 1)
+        self.assertEqual(factories[0][0][-1], "5")  # A1 allowance, not the declared 100.
+
+    def test_bounded_cli_input_cycle_mutation_refuses_before_guard_reads(self):
+        original = orchestrator._run_bounded_cycle
+        observed = orchestrator._observe_cycle_inputs
+        for value in [None, "wrong", "b" * 32, "missing"]:
+            f = self.fixture(); calls = []
+            def adapter(inputs, **kwargs):
+                if value == "missing": inputs.pop("cycle_id")
+                else: inputs["cycle_id"] = value
+                # Exercise the captured boundary directly; don't give corrupt inputs to A3.
+                frame = kwargs["guard"]("entry", None)
+                self.assertEqual(frame, {"changed": True, "reason": "input_changed", "head_changed": False, "trusted_expectation": None})
+                return {"terminal_outcome": "input_changed", "unresolved": False}
+            def observe(*args): calls.append(args); return observed(*args)
+            with self.subTest(value=value):
+                (code, result, _), factories, launches, _ = self.run_fixture(f, _run_bounded_cycle=adapter, _observe_cycle_inputs=observe)
+                self.assertEqual(code, 2); self.assertFalse(calls); self.assertFalse(launches); self.assertFalse(factories)
+
+    def test_bounded_cli_before_read_resume_admission_no_foreign_content(self):
+        original = orchestrator._cycle_guard_read
+        for mutation in ["undeclared", "symlink", "missing"]:
+            f = self.fixture(); path = f.declared_resume(); forbidden = f.root / "foreign.json"
+            forbidden.write_text(path.read_text())
+            if mutation == "undeclared":
+                f.item["workflow_runs"][0]["artifacts"]["team_run_path"] = str(forbidden); f.write_queue()
+            elif mutation == "symlink":
+                path.unlink(); path.symlink_to(forbidden)
+            else: path.unlink()
+            reads = []
+            def read(value):
+                if str(value) == str(forbidden): raise AssertionError("foreign content read before admission")
+                reads.append(str(value)); return original(value)
+            with self.subTest(mutation=mutation):
+                (code, result, _), factories, launches, _ = self.run_fixture(f, _cycle_guard_read=read)
+                self.assertEqual(code, 2); self.assertFalse(launches); self.assertFalse(factories)
+                self.assertNotIn(str(forbidden), reads)
+
+    def test_bounded_cli_guard_admits_all_template_candidates_before_content(self):
+        f = self.fixture(); extra = f.templates / "new.json"; extra.write_text("untrusted content")
+        original = orchestrator._cycle_guard_read; reads = []
+        def read(path):
+            reads.append(path)
+            if str(path) in {str(extra), str(f.template_path)}: raise AssertionError("template read before membership admission")
+            return original(path)
+        (code, result, _), _, launches, _ = self.run_fixture(f, _cycle_guard_read=read)
+        self.assertEqual(code, 2); self.assertFalse(launches)
+        self.assertNotIn(str(extra), reads); self.assertNotIn(str(f.template_path), reads)
+
+    def test_bounded_cli_root_inode_replacement_refuses_without_reinitialization(self):
+        f = self.fixture(); original = orchestrator._bounded_cli_jobs; calls = []
+        def jobs(root, identity=None):
+            calls.append(identity)
+            result = original(root, identity)
+            if identity is None:
+                root.rename(root.with_suffix(".displaced")); root.mkdir()
+            return result
+        (code, result, _), factories, launches, _ = self.run_fixture(f, _bounded_cli_jobs=jobs)
+        self.assertEqual(code, 2); self.assertFalse(launches); self.assertFalse(factories)
+        self.assertEqual(sum(value is None for value in calls), 1)
+
+    def test_bounded_cli_deadline_worker_construction_charged_no_process(self):
+        from unittest.mock import patch
+        f = self.fixture(); now = [1.0]
+        worker = orchestrator.atlas_work_items.LocalCommandOperationWorker
+        original = worker.__init__
+        def initialize(instance, *args, **kwargs):
+            result = original(instance, *args, **kwargs); now[0] = 200.0; return result
+        with patch.object(worker, "__init__", initialize), patch.object(orchestrator.time, "monotonic", lambda: now[0]):
+            (code, result, error), factories, launches, _ = self.run_fixture(f)
+        self.assertEqual(result["terminal_outcome"], "cancelled", (result, error)); self.assertFalse(launches)
+        f.reload(); self.assertTrue(f.item["result"]["evidence"]["supervisor_no_launch"])
+        self.assertEqual(result["counters"]["roles_reserved"], 1)
+
+    def test_bounded_cli_signal_during_worker_preserves_original_uncertainty(self):
+        import signal
+        original = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        f = self.fixture()
+        def stop(count, kwargs): signal.raise_signal(signal.SIGTERM)
+        (code, result, error), _, launches, _ = self.run_fixture(f, hook=stop)
+        self.assertEqual(code, 2); self.assertEqual(len(launches), 1)
+        f.reload(); self.assertEqual(f.item["status"], "blocked")
+        self.assertFalse(f.item["result"]["evidence"]["invocation_completed"])
+        self.assertEqual(f.item["process_uncertainty"]["status"], "unresolved")
+        self.assertTrue(result["unresolved"]); self.assertIsNone(result["closure_witness"])
+        self.assertEqual({sig: signal.getsignal(sig) for sig in original}, original)
+
+    def test_bounded_cli_stop_created_during_preflight_prevents_claim(self):
+        f = self.fixture(); original = orchestrator._observe_cycle_inputs
+        def observe(pins, frozen, checkpoint, operation):
+            frame = original(pins, frozen, checkpoint, operation)
+            if checkpoint == "entry": (f.root / "stop").touch()
+            return frame
+        (code, result, error), factories, launches, _ = self.run_fixture(f, _observe_cycle_inputs=observe)
+        self.assertEqual(result["terminal_outcome"], "cancelled", (result, error)); self.assertFalse(factories); self.assertFalse(launches)
+        self.assertEqual(result["counters"]["claims_reserved"], 0)
+
+
+    def test_bounded_cli_unknown_result_ack_preserves_once_and_releases_lock(self):
+        from unittest.mock import patch
+        import fcntl, os
+        f = self.fixture(); provider = orchestrator.atlas_work_items.AtlasWorkItemOperationProvider
+        original = provider.record_result; calls = []
+        def record(instance, operation, result):
+            calls.append(copy.deepcopy(result.to_dict()))
+            original(instance, operation, result)
+            raise OSError("lost returned acknowledgment")
+        with patch.object(provider, "record_result", record):
+            (code, result, error), factories, launches, _ = self.run_fixture(f)
+        self.assertEqual(code, 2); self.assertEqual(len(calls), 1); self.assertEqual(len(launches), 1)
+        f.reload(); self.assertEqual(f.item["result"], calls[0]); self.assertTrue(result["unresolved"])
+        self.assertEqual(result["failure"], "result_unknown"); self.assertIsNone(result["closure_witness"])
+        lock = next((f.root / ".atlas-supervisor").glob("*/controller.lock"))
+        fd = os.open(lock, os.O_RDWR)
+        try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally: os.close(fd)
+
+    def test_bounded_cli_stop_inspection_permission_failure_is_latched(self):
+        from unittest.mock import patch
+        f = self.fixture(); token = orchestrator._BoundedCliCancellation(str(f.root / "stop"))
+        with patch.object(orchestrator, "_cycle_guard_open", side_effect=PermissionError("uninspectable")) as opening:
+            for _ in range(2):
+                with self.assertRaises(PermissionError): token.is_set()
+            self.assertEqual(opening.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
