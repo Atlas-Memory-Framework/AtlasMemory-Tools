@@ -1874,5 +1874,799 @@ sys.exit(3)
                 self.assertFalse((state / ("c" * 32 + ".jsonl")).exists())
 
 
+class InputGuardFixture:
+    """Temporary real repositories and accepted provider/workflow artifacts."""
+    def __init__(self, case, *, source_id="work/123"):
+        import tempfile
+        import atlas_workflows
+        self.case = case
+        self.temporary = tempfile.TemporaryDirectory()
+        case.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.runtime, self.execution = self.root / "runtime", self.root / "execution"
+        self.inputs_root = self.root / "inputs"
+        self.runtime.mkdir(); self.execution.mkdir(); self.inputs_root.mkdir()
+        for checkout in (self.runtime, self.execution):
+            self.git(checkout, "init", "-q")
+        implementation = self.runtime / "templates/local-automation-runtime"
+        implementation.mkdir(parents=True)
+        (implementation / "runtime.py").write_text("runtime implementation\n")
+        for name in ("a.txt", "b.txt", "outside.txt"):
+            (self.execution / name).write_text(name + " baseline\n")
+        self.commit(self.runtime); self.commit(self.execution)
+        self.queue = self.root / "queue.json"
+        self.pins_path = self.root / "pins.json"
+        self.plan, self.spec, self.config = [self.inputs_root / name for name in ("plan.md", "spec.md", "commands.json")]
+        self.plan.write_text("source plan\n"); self.spec.write_text("source specification\n")
+        self.config.write_text('{"commands": {"default": ["synthetic-never-executed"]}}\n')
+        self.templates = self.inputs_root / "templates"; self.templates.mkdir()
+        self.template_path = self.templates / "lifecycle.json"
+        self.template_value = json.loads((ROOT / "team-templates/work-item-change-lifecycle.json").read_text())
+        self.template_path.write_text(json.dumps(self.template_value))
+        self.agent_root = self.inputs_root / "instructions"
+        self.instructions = []
+        for name in ("test-engineer", "code-reviewer"):
+            path = self.agent_root / "agents" / (name + ".md")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("---\nname: " + name + "\n---\n" + name + " instructions\n")
+            self.instructions.append(path)
+        self.registry = self.inputs_root / "registry.json"
+        self.registry_value = {"agents": {name: {"source": "", "description": name} for name in
+            ("implementation", "semantic-alignment", "evidence-rollup")}}
+        self.registry.write_text(json.dumps(self.registry_value))
+        self.source_id = source_id
+        self.item = {"id": source_id, "operation_id": "operation:" + source_id, "title": "Synthetic scoped change",
+            "status": "ready", "goal": "Update the scoped file with useful evidence.",
+            "spec_path": str(self.spec), "spec_hash": self.sha(self.spec),
+            "scheduler": {"execution_repo": str(self.execution), "base_branch": "main", "write_scope": ["a.txt"],
+                "workflow_kind": "work-item", "team_template": "work-item-change-lifecycle"},
+            "metadata": {"acceptance_criteria": ["The change has concrete verification."],
+                "source_plan": {"path": str(self.plan), "hash": self.sha(self.plan)}}}
+        self.payload = {"version": 1, "work_items": [self.item]}
+        self.write_queue()
+        self.pins = {"schema_version": 1, "kind": "atlas-local-supervisor-pins", "queue_path": str(self.queue),
+            "runtime": {"checkout_path": str(self.runtime), "head": self.head(self.runtime)},
+            "execution_checkouts": [{"checkout_path": str(self.execution), "head": self.head(self.execution), "entry_changes": []}],
+            "inputs": [], "template_source": {"mode": "directory", "path": str(self.templates), "candidates": [str(self.template_path)]},
+            "admitted_item_ids": [source_id], "item_closure": []}
+        self.extra_inputs = []
+        self.repin()
+        self.store = orchestrator.atlas_work_items.AtlasWorkItemStore(self.queue)
+        self.provider = orchestrator.atlas_work_items.AtlasWorkItemOperationProvider(self.store, claimed_by="synthetic-input-guard")
+
+    def git(self, checkout, *args):
+        return orchestrator._cycle_guard_git(str(checkout), "-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.invalid", *args)
+
+    def commit(self, checkout):
+        self.git(checkout, "add", ".")
+        self.git(checkout, "commit", "-qm", "synthetic baseline")
+
+    def head(self, checkout):
+        return self.git(checkout, "rev-parse", "HEAD").decode().strip()
+
+    @staticmethod
+    def sha(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def write_queue(self):
+        self.queue.write_text(json.dumps(self.payload))
+
+    def reload(self):
+        self.payload = json.loads(self.queue.read_text())
+        self.item = self.payload["work_items"][0]
+
+    def repin(self):
+        rows = [("plan", self.plan), ("spec", self.spec), ("role_command_config", self.config),
+                ("team_template", self.template_path)]
+        if self.registry is not None:
+            rows.append(("registry", self.registry))
+        rows.extend(("agent_instruction", path) for path in self.instructions)
+        rows.extend(self.extra_inputs)
+        self.pins["inputs"] = sorted([{"kind": kind, "path": str(path), "sha256": self.sha(path)} for kind, path in rows], key=lambda row: row["path"])
+        closure = []
+        by_id = {orchestrator.atlas_work_items.item_id(item): item for item in self.payload["work_items"]}
+        for source_id in sorted(by_id):
+            item = by_id[source_id]
+            operation = orchestrator._cycle_guard_project(item, by_id)
+            scheduler = item.get("scheduler", {})
+            deps = sorted(set(orchestrator.atlas_work_items.list_value(scheduler.get("depends_on") or item.get("depends_on"))))
+            closure.append({"item_id": source_id, "operation_id": operation["operation_id"],
+                "execution_checkout": operation["execution_repo"], "depends_on": deps,
+                "immutable_sha256": orchestrator.atlas_work_items.content_hash(orchestrator._cycle_guard_immutable(operation, deps))})
+        self.pins["item_closure"] = closure
+        self.write_pins()
+
+    def write_pins(self):
+        raw = (json.dumps(self.pins, indent=2) + "\n").encode()
+        self.pins_path.write_bytes(raw)
+        self.pins = orchestrator._decode_cycle_pins(raw)
+        self.frozen = {"pins_path": str(self.pins_path), "pins_raw_sha256": hashlib.sha256(raw).hexdigest(),
+            "cycle_id": "a" * 32, "source_snapshot": None, "progress_by_item": {}}
+
+    @property
+    def jobs(self):
+        key = hashlib.sha256(str(self.queue).encode()).hexdigest()
+        return self.queue.parent / ".atlas-supervisor" / key / (self.frozen["cycle_id"] + ".jobs")
+
+    def observe(self, checkpoint="entry", operation=None):
+        return orchestrator._observe_cycle_inputs(self.pins, self.frozen, checkpoint, operation)
+
+    def operation(self):
+        self.reload()
+        return self.provider.project(self.item, {orchestrator.atlas_work_items.item_id(row): row for row in self.payload["work_items"]})
+
+    def selectors(self):
+        import atlas_workflows
+        templates = atlas_workflows.load_team_templates(self.templates)
+        registry = atlas_workflows.load_agent_registry(self.registry) if self.registry else None
+        return orchestrator._cycle_guard_selectors(self.pins, templates, registry)
+
+    def worker(self):
+        selected = self.selectors()
+        return orchestrator.atlas_work_items.LocalCommandOperationWorker(None, jobs_dir=self.jobs,
+            templates_dir=selected["templates_dir"], agent_registry_path=selected["agent_registry_path"], agent_root=selected["agent_root"])
+
+    def stage(self, operation, role_number, *, invocation=None, job_dir=None):
+        import atlas_workflows
+        invocation = invocation or format(role_number + 1, "032x")
+        worker = self.worker()
+        job_dir = job_dir or self.jobs / ("atlas-work-item-" + orchestrator.atlas_work_items.safe_id(operation.source_id) + "-" + invocation)
+        job_dir.mkdir(parents=True)
+        evidence = worker.write_workflow_artifacts(operation, job_dir, invocation, self.queue)
+        self.case.assertNotIn("workflow_error", evidence)
+        template = atlas_workflows.load_team_template(self.template_path)
+        role = template.roles[role_number]
+        review = {"verdict": "pass", "reason": "Scoped implementation matches every stated acceptance condition.",
+                  "evidence": ["Inspected the implementation and focused verification output."]} if role.goal_gate else None
+        result = atlas_workflows.TeamRunRoleResult(role.id, "complete", {key: "Substantive " + key for key in role.must_produce},
+            evidence=["Synthetic focused verification passed."], goal_review=review)
+        results_path = job_dir / "team-role-results.json"
+        results_path.write_text(json.dumps([result.to_dict()]))
+        evidence = worker.apply_workflow_role_results(evidence, results_path)
+        self.case.assertNotIn("workflow_result_error", evidence)
+        status = "done" if evidence["team_run_status"] == "complete" else "ready"
+        if status == "ready":
+            evidence["workflow_continuation"] = {"reason": "required workflow outputs remain incomplete", "next_status": "ready"}
+        return orchestrator.atlas_work_items.OperationResult(status, 0, "Synthetic role completed", evidence | {
+            "process_invocation_id": invocation, "invocation_completed": True, "termination_proved": True})
+
+    def settle(self, operation, result):
+        self.provider.record_result(operation, result)
+        self.reload()
+        self.case.assertEqual(self.item["result"], result.to_dict())
+        self.frozen["progress_by_item"][operation.source_id] = {"run_id": result.evidence["team_run"]["run_id"],
+            "completed_roles": sorted(result.evidence["completed_roles"])}
+
+    def declared_resume(self, *, complete=False):
+        import atlas_workflows
+        template = atlas_workflows.load_team_template(self.template_path)
+        operation = self.operation()
+        run = atlas_workflows.TeamRun.start(run_id="preexisting-logical-run", template=template, work_item_id=self.source_id)
+        count = len(template.roles) if complete else 1
+        for role in template.roles[:count]:
+            review = {"verdict": "pass", "reason": "All intended requirements and checks are satisfied.",
+                "evidence": ["Reviewed implementation and tests against the specification."]} if role.goal_gate else None
+            run.record_role_result(atlas_workflows.TeamRunRoleResult(role.id, "complete", {name: "accepted " + name for name in role.must_produce}, goal_review=review))
+        run.refresh_status(template)
+        path = self.execution / "resume.json"
+        atlas_workflows.save_team_run(path, run)
+        self.git(self.execution, "add", "resume.json"); self.git(self.execution, "commit", "-qm", "declared resume")
+        self.pins["execution_checkouts"][0]["head"] = self.head(self.execution)
+        expected = orchestrator._cycle_guard_expected(operation.to_dict(), template)
+        self.item["workflow_runs"] = [{"contract_hash": expected["contract_hash"], "rework_count": 0,
+            "team_run": atlas_workflows.team_run_summary(template, run), "artifacts": {"team_run_path": str(path)}}]
+        self.write_queue()
+        self.extra_inputs.append(("entry_file", path)); self.repin()
+        return path
+
+
+class InputGuardTests(unittest.TestCase):
+    def healthy(self, frame):
+        self.assertEqual(set(frame), {"changed", "reason", "head_changed", "trusted_expectation"})
+        self.assertFalse(frame["changed"], frame)
+        self.assertIsNone(frame["reason"])
+        self.assertFalse(frame["head_changed"])
+
+    def refused(self, fixture, checkpoint="entry", operation=None, *, reason="input_changed", head=False):
+        before = copy.deepcopy(fixture.frozen)
+        frame = fixture.observe(checkpoint, operation)
+        self.assertEqual(frame, {"changed": True, "reason": reason, "head_changed": head, "trusted_expectation": None})
+        self.assertEqual(fixture.frozen, before)
+        return frame
+
+    def test_input_guard_fresh_shape_expectations_and_write_once_custody(self):
+        f = InputGuardFixture(self)
+        self.healthy(f.observe())
+        self.assertEqual(set(f.frozen), {"pins_path", "pins_raw_sha256", "cycle_id", "source_snapshot", "progress_by_item"})
+        self.assertEqual(set(f.frozen["source_snapshot"]), {"input_digests", "template_candidates", "runtime_head", "execution_heads", "entry_changes", "immutable_inputs", "expected_static"})
+        self.assertEqual(f.frozen["progress_by_item"], {f.source_id: {"run_id": None, "completed_roles": []}})
+        frame = f.observe("before_claim", f.operation().to_dict()); self.healthy(frame)
+        expected = frame["trusted_expectation"]
+        self.assertEqual(len(expected["roles"]), 5)
+        self.assertEqual(expected["completed_roles_before"], [])
+        self.assertIsNone(expected["run_id"])
+        expected["roles"][0]["required_outputs"].append("foreign")
+        self.assertEqual(len(f.frozen["source_snapshot"]["expected_static"][f.source_id]["roles"][0]["required_outputs"]), 3)
+        self.refused(f)
+        self.healthy(f.observe("before_step"))
+
+    def test_input_guard_five_real_stages_move_artifacts_keep_run_and_provider_rollup(self):
+        from unittest.mock import patch
+        f = InputGuardFixture(self, source_id="Unicode/é")
+        self.healthy(f.observe())
+        f.jobs.mkdir(parents=True)
+        run_id = None
+        seen_paths = []
+        for number in range(5):
+            with self.subTest(role=number):
+                self.healthy(f.observe("before_step"))
+                selected = f.operation()
+                before = f.observe("before_claim", selected.to_dict()); self.healthy(before)
+                claimed = f.provider.claim(selected)
+                held = f.observe("after_claim", claimed.to_dict()); self.healthy(held)
+                result = f.stage(claimed, number)
+                after = f.observe("after_worker", claimed.to_dict()); self.healthy(after)
+                self.assertEqual(after["trusted_expectation"], held["trusted_expectation"])
+                assessment = orchestrator._bounded_result_assessment(result.to_dict(), held["trusted_expectation"])
+                self.assertEqual(assessment["decision"], "done_candidate" if number == 4 else "continue_candidate")
+                path = result.evidence["team_run_path"]; seen_paths.append(path)
+                run_id = run_id or result.evidence["team_run"]["run_id"]
+                self.assertEqual(result.evidence["team_run"]["run_id"], run_id)
+                reads = []
+                original = Path.read_text
+                def read_text(path, *args, **kwargs):
+                    if path.name == "team-rollup.md":
+                        reads.append(str(path))
+                    return original(path, *args, **kwargs)
+                with patch.object(Path, "read_text", read_text):
+                    f.settle(claimed, result)
+                self.assertEqual(reads, [result.evidence["team_rollup_path"]])
+                self.assertEqual(Path(reads[0]).parent, Path(path).parent)
+                self.healthy(f.observe("before_step"))
+                if number < 3:
+                    self.assertEqual(result.evidence["goal_acceptance"]["verdict"], "missing")
+                else:
+                    self.assertEqual(result.evidence["goal_acceptance"]["verdict"], "pass")
+        self.assertEqual(len(set(seen_paths)), 5)
+        self.assertTrue(all(str(f.jobs) in path for path in seen_paths))
+        self.assertEqual(len(f.frozen["progress_by_item"][f.source_id]["completed_roles"]), 5)
+
+    def test_input_guard_declared_entry_resume_and_complete_baseline(self):
+        for complete in (False, True):
+            with self.subTest(complete=complete):
+                f = InputGuardFixture(self)
+                f.declared_resume(complete=complete)
+                self.healthy(f.observe())
+                frame = f.observe("before_claim", f.operation().to_dict()); self.healthy(frame)
+                self.assertEqual(frame["trusted_expectation"]["run_id"], "preexisting-logical-run")
+                self.assertEqual(len(frame["trusted_expectation"]["completed_roles_before"]), 5 if complete else 1)
+                loaded = f.worker().load_resumable_team_run(f.queue, f.source_id, "work-item-change-lifecycle",
+                    contract_hash=frame["trusted_expectation"]["contract_hash"], rework_count=0, required=not complete)
+                self.assertEqual(loaded.id, "preexisting-logical-run") if not complete else self.assertIsNone(loaded)
+
+    def test_input_guard_template_membership_type_barrier_precedes_all_contents(self):
+        from unittest.mock import patch
+        for change in ("new", "missing", "symlink", "directory", "fifo"):
+            with self.subTest(change=change):
+                f = InputGuardFixture(self)
+                candidate = f.templates / "extra.json"
+                if change == "new": candidate.write_text("new template")
+                elif change == "missing": f.template_path.unlink()
+                elif change == "symlink": f.template_path.unlink(); f.template_path.symlink_to(f.plan)
+                elif change == "directory": f.template_path.unlink(); f.template_path.mkdir()
+                else:
+                    import os
+                    f.template_path.unlink(); os.mkfifo(f.template_path)
+                original = orchestrator._cycle_guard_read
+                reads = []
+                def reader(path):
+                    reads.append(path)
+                    return original(path)
+                with patch.object(orchestrator, "_cycle_guard_read", reader):
+                    self.refused(f)
+                self.assertFalse(set(f.pins["template_source"]["candidates"]) & set(reads))
+                self.assertNotIn(str(candidate), reads)
+
+    def test_input_guard_all_read_set_bytes_and_raw_pins_rechecked(self):
+        for kind in ("plan", "spec", "role_command_config", "team_template", "registry", "agent_instruction", "entry_file", "raw-pins"):
+            for checkpoint in ("entry", "before_step", "before_claim", "after_claim", "after_worker"):
+                with self.subTest(kind=kind, checkpoint=checkpoint):
+                    f = InputGuardFixture(self)
+                    if kind == "entry_file":
+                        path = f.execution / "dirty.txt"; path.write_text("declared dirty bytes")
+                        f.extra_inputs.append(("entry_file", path))
+                        f.pins["execution_checkouts"][0]["entry_changes"] = [{"path": "dirty.txt", "index_state": "untracked", "worktree_state": "untracked",
+                            "index_sha256": None, "worktree_sha256": f.sha(path)}]
+                        f.repin()
+                    operation = f.operation().to_dict() if checkpoint not in {"entry", "before_step"} else None
+                    if checkpoint != "entry": self.healthy(f.observe())
+                    if kind == "raw-pins":
+                        f.pins_path.write_bytes(f.pins_path.read_bytes() + b" ")
+                    else:
+                        path = Path(next(row["path"] for row in f.pins["inputs"] if row["kind"] == kind))
+                        path.write_bytes(path.read_bytes() + b"\nchanged")
+                    self.refused(f, checkpoint, operation)
+
+    def test_input_guard_lifecycle_result_counters_new_items_do_not_change_fingerprint(self):
+        f = InputGuardFixture(self)
+        self.healthy(f.observe())
+        initial = copy.deepcopy(f.frozen["source_snapshot"])
+        f.item.update(status="running", state="running", claim={"owner": "synthetic"}, result={"status": "ready"}, evidence=["mutable"],
+            lifecycle={"state": "running", "rework_count": 9}, previous_claims=[{"owner": "old"}], process_uncertainty={"status": "resolved"})
+        f.payload["work_items"].append({"id": "new-unadmitted", "goal": "does not join cycle"})
+        f.write_queue()
+        self.healthy(f.observe("before_step"))
+        self.assertEqual(f.frozen["source_snapshot"], initial)
+        self.assertEqual(set(f.frozen["progress_by_item"]), {f.source_id})
+
+    def test_input_guard_immutable_effective_fields_rework_and_dependency_drift(self):
+        mutations = [lambda f: f.item.update(goal="Changed instructions"), lambda f: f.item.update(title="Changed title"),
+            lambda f: f.item["scheduler"].update(write_scope=["b.txt"]), lambda f: f.item["scheduler"].update(depends_on=["foreign"]),
+            lambda f: f.item["scheduler"].update(workflow_kind="review"), lambda f: f.item["scheduler"].update(required_outputs=["foreign"]),
+            lambda f: f.item.update(labels=["priority:p0"]), lambda f: f.item["scheduler"].update(parallel_group="other"),
+            lambda f: f.item.update(previous_attempts=[{"reason": "new rework", "evidence": ["changed"]}]),
+            lambda f: f.item["metadata"]["source_plan"].update(hash="f" * 64), lambda f: f.item.update(operation_id="foreign-operation")]
+        for index, mutation in enumerate(mutations):
+            with self.subTest(field=index):
+                f = InputGuardFixture(self); self.healthy(f.observe()); mutation(f); f.write_queue()
+                self.refused(f, "before_step")
+
+    def test_input_guard_closure_completed_dependency_is_pinned_and_not_dispatchable(self):
+        f = InputGuardFixture(self)
+        dependency = copy.deepcopy(f.item)
+        dependency.update(id="dependency", operation_id="operation:dependency", status="done", goal="Completed dependency goal")
+        dependency["scheduler"]["workflow_kind"] = "generic"
+        dependency["scheduler"]["team_template"] = ""
+        f.item["scheduler"]["depends_on"] = ["dependency"]
+        f.payload["work_items"].append(dependency); f.write_queue(); f.repin()
+        self.healthy(f.observe())
+        self.assertEqual(set(f.frozen["source_snapshot"]["immutable_inputs"]), {f.source_id, "dependency"})
+        self.assertEqual(set(f.frozen["source_snapshot"]["expected_static"]), {f.source_id})
+        self.refused(f, "before_claim", f.provider.project(dependency).to_dict())
+        dependency["goal"] = "Changed dependency instructions"; f.write_queue()
+        self.refused(f, "before_step")
+
+    def test_input_guard_execution_scope_add_delete_rename_and_commit(self):
+        for mode in ("in-scope", "out-of-scope", "delete", "rename", "commit-in", "commit-out", "runtime-dirty", "runtime-unrelated", "runtime-head"):
+            with self.subTest(mode=mode):
+                f = InputGuardFixture(self); self.healthy(f.observe())
+                if mode in {"in-scope", "commit-in"}: (f.execution / "a.txt").write_text("new scoped bytes")
+                elif mode in {"out-of-scope", "commit-out"}: (f.execution / "outside.txt").write_text("escaped bytes")
+                elif mode == "delete": (f.execution / "outside.txt").unlink()
+                elif mode == "rename": (f.execution / "a.txt").rename(f.execution / "outside-new.txt")
+                elif mode == "runtime-dirty": (f.runtime / "templates/local-automation-runtime/runtime.py").write_text("modified runtime")
+                elif mode == "runtime-unrelated":
+                    (f.runtime / "notes.md").write_text("unrelated")
+                    (f.runtime / "unrelated-link").symlink_to(f.plan)
+                elif mode == "runtime-head":
+                    (f.runtime / "notes.md").write_text("committed unrelated"); f.commit(f.runtime)
+                if mode.startswith("commit-"): f.commit(f.execution)
+                if mode in {"in-scope", "runtime-unrelated"}: self.healthy(f.observe("before_step"))
+                else:
+                    self.refused(f, "before_step", reason="out_of_scope_change" if mode in {"out-of-scope", "delete", "rename", "commit-out"} else "input_changed",
+                        head=mode.startswith("commit-") or mode == "runtime-head")
+
+    def test_input_guard_entry_index_and_worktree_exact_states(self):
+        for mode in ("modified", "staged", "staged-and-modified", "added", "deleted", "staged-deleted", "untracked"):
+            with self.subTest(mode=mode):
+                f = InputGuardFixture(self)
+                path = f.execution / ("new.txt" if mode in {"added", "untracked"} else "a.txt")
+                if mode in {"deleted", "staged-deleted"}:
+                    path.unlink()
+                else:
+                    path.write_text("entry dirty " + mode)
+                if mode in {"staged", "staged-and-modified", "added", "staged-deleted"}: f.git(f.execution, "add", "-A")
+                if mode == "staged-and-modified": path.write_text("worktree differs from staged")
+                _, tree, index, paths = orchestrator._cycle_guard_checkout(str(f.execution))
+                rows = orchestrator._cycle_guard_changes(str(f.execution), tree, index, paths)
+                f.pins["execution_checkouts"][0]["entry_changes"] = rows
+                if path.exists(): f.extra_inputs.append(("entry_file", path))
+                f.repin(); self.healthy(f.observe())
+                self.assertEqual(f.frozen["source_snapshot"]["entry_changes"][str(f.execution)], rows)
+                self.healthy(f.observe("before_step"))
+                if rows[0]["index_sha256"]:
+                    f.pins["execution_checkouts"][0]["entry_changes"][0]["index_sha256"] = "f" * 64
+                    f.write_pins(); self.refused(f)
+
+    def test_input_guard_unexpected_entry_changes_and_layer_digest_mismatch(self):
+        for mode in ("untracked", "deletion", "staged", "symlink", "ignored"):
+            with self.subTest(mode=mode):
+                f = InputGuardFixture(self)
+                if mode == "untracked": (f.execution / "new.txt").write_text("unexpected")
+                elif mode == "deletion": (f.execution / "a.txt").unlink()
+                elif mode == "staged": (f.execution / "a.txt").write_text("unexpected staged"); f.git(f.execution, "add", "a.txt")
+                elif mode == "symlink": (f.execution / "a.txt").unlink(); (f.execution / "a.txt").symlink_to(f.plan)
+                else:
+                    (f.execution / ".gitignore").write_text("ignored.txt\n"); f.commit(f.execution)
+                    f.pins["execution_checkouts"][0]["head"] = f.head(f.execution); f.write_pins()
+                    (f.execution / "ignored.txt").write_text("ignored is still untracked")
+                self.refused(f)
+
+    def test_input_guard_shape_cycles_and_partial_initialization_refuse_before_read(self):
+        from unittest.mock import patch
+        for mutation in (lambda f: f.frozen.pop("cycle_id"), lambda f: f.frozen.update(cycle_id="stale"),
+            lambda f: f.frozen.update(extra="owner"), lambda f: f.frozen.update(progress_by_item=[]),
+            lambda f: f.frozen.update(pins_raw_sha256=True)):
+            f = InputGuardFixture(self); mutation(f)
+            with patch.object(orchestrator, "_cycle_guard_read", side_effect=AssertionError("must refuse before reads")):
+                self.refused(f)
+        f = InputGuardFixture(self)
+        f.frozen["progress_by_item"][f.source_id] = {"run_id": None, "completed_roles": []}
+        self.refused(f)
+        f = InputGuardFixture(self); self.healthy(f.observe())
+        for checkpoint, operation in (("unknown", None), ("entry", {}), ("before_claim", None)):
+            self.refused(f, checkpoint, operation)
+
+    def test_input_guard_selector_registry_first_zero_one_multiple_and_sources(self):
+        import atlas_workflows
+        from unittest.mock import patch
+        f = InputGuardFixture(self)
+        # Registry shadows a Markdown reference, so its nonexistent local root
+        # must not constrain the derived root or cause a fallback probe.
+        f.registry_value["agents"]["shadow"] = {"ref": "agents/test-engineer.md", "source": str(f.instructions[1])}
+        f.registry.write_text(json.dumps(f.registry_value)); f.repin()
+        self.healthy(f.observe()); self.assertEqual(f.selectors()["agent_root"], str(f.agent_root))
+        template = atlas_workflows.load_team_template(f.template_path)
+        registry = atlas_workflows.load_agent_registry(f.registry)
+        resolved = atlas_workflows.resolve_role_agent(template.roles[1], registry=registry, agent_root=f.agent_root)
+        self.assertEqual(resolved.source, str(f.instructions[1]))
+        for source in ("agents/relative.md", "https://example.invalid/instruction", str(f.inputs_root / "undeclared.md")):
+            with self.subTest(source=source):
+                f = InputGuardFixture(self)
+                f.registry_value["agents"]["implementation"]["source"] = source
+                f.registry.write_text(json.dumps(f.registry_value)); f.repin()
+                self.refused(f)
+        f = InputGuardFixture(self)
+        other = f.inputs_root / "other-registry.json"; other.write_text('{"agents":{"other":{"source":""}}}')
+        f.extra_inputs.append(("registry", other)); f.repin()
+        original = orchestrator._cycle_guard_read
+        with patch.object(orchestrator, "_cycle_guard_read", side_effect=lambda path: (_ for _ in ()).throw(AssertionError("registry content read")) if path in {str(f.registry), str(other)} else original(path)):
+            self.refused(f)
+        f = InputGuardFixture(self)
+        for role in f.template_value["roles"]:
+            role["agent_ref"] = role["id"]
+        f.template_path.write_text(json.dumps(f.template_value)); f.registry = None; f.repin()
+        self.healthy(f.observe()); self.assertIsNone(f.selectors()["agent_registry_path"]); self.assertIsNone(f.selectors()["agent_root"])
+
+    def test_input_guard_selector_root_ambiguity_unresolved_uri_and_absolute_sentinel(self):
+        import atlas_workflows
+        for mode in ("ambiguous", "absent", "uri", "absolute"):
+            with self.subTest(mode=mode):
+                f = InputGuardFixture(self)
+                if mode == "ambiguous":
+                    for instruction in list(f.instructions):
+                        alternate = f.inputs_root / "other-instructions" / "agents" / instruction.name
+                        alternate.parent.mkdir(parents=True, exist_ok=True); alternate.write_text("different " + instruction.name)
+                        f.instructions.append(alternate)
+                elif mode == "absent": f.instructions = f.instructions[:1]
+                elif mode == "uri": f.registry = None
+                else:
+                    for role in f.template_value["roles"]:
+                        if role["agent_ref"].startswith("agents/"):
+                            role["agent_ref"] = str(f.agent_root / role["agent_ref"])
+                    f.template_path.write_text(json.dumps(f.template_value))
+                f.repin()
+                if mode != "absolute": self.refused(f)
+                else:
+                    self.healthy(f.observe()); selectors = f.selectors()
+                    self.assertEqual(selectors["agent_root"], str(f.queue.parent))
+                    template = atlas_workflows.load_team_template(f.template_path)
+                    self.assertIsNone(atlas_workflows.resolve_role_agent(template.roles[1], agent_root=None))
+                    self.assertEqual(atlas_workflows.resolve_role_agent(template.roles[1], agent_root=selectors["agent_root"]).source, str(f.instructions[0]))
+
+    def test_input_guard_declared_resume_drift_missing_metadata_and_loaded_evidence(self):
+        mutations = {
+            "contract": lambda f, p: f.item["workflow_runs"][-1].update(contract_hash="f" * 64),
+            "rework": lambda f, p: f.item["workflow_runs"][-1].update(rework_count=1),
+            "missing-path": lambda f, p: f.item["workflow_runs"][-1].update(artifacts={}),
+            "undeclared": lambda f, p: f.item["workflow_runs"][-1]["artifacts"].update(team_run_path=str(f.root / "unreadable-foreign.json")),
+            "newest-wrong": lambda f, p: f.item["workflow_runs"].append({"team_run": {"template_id": "foreign"}}),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name):
+                f = InputGuardFixture(self); path = f.declared_resume(); mutate(f, path); f.write_queue()
+                self.refused(f)
+        for mode in ("identity", "run-id", "role-key", "outputs", "goal", "summary", "missing", "symlink", "hardlink"):
+            with self.subTest(mode=mode):
+                f = InputGuardFixture(self); path = f.declared_resume()
+                if mode == "missing": path.unlink()
+                elif mode == "symlink": path.unlink(); path.symlink_to(f.plan)
+                elif mode == "hardlink":
+                    import os
+                    os.link(path, f.execution / "hardlink.json")
+                elif mode == "summary": f.item["workflow_runs"][-1]["team_run"]["work_item_id"] = "foreign"; f.write_queue()
+                else:
+                    value = json.loads(path.read_text())
+                    if mode == "identity": value["work_item_id"] = "foreign"
+                    elif mode == "run-id": value["id"] = "foreign"
+                    elif mode == "role-key": value["role_results"]["implementation"]["role_id"] = "foreign"
+                    elif mode == "outputs": value["role_results"]["implementation"]["outputs"] = {}
+                    else: value["role_results"]["unknown-goal"] = value["role_results"]["implementation"]
+                    path.write_text(json.dumps(value))
+                    # Pin malformed bytes deliberately, so content validation is
+                    # independently tested rather than only hash refusal.
+                    f.git(f.execution, "add", "resume.json"); f.git(f.execution, "commit", "-qm", "malformed resume fixture")
+                    f.pins["execution_checkouts"][0]["head"] = f.head(f.execution); f.repin()
+                self.refused(f)
+
+    def test_input_guard_owned_resume_path_refusal_precedes_target_probe(self):
+        from unittest.mock import patch
+        for mode in ("foreign-cycle", "lookalike", "traversal", "uri", "extra-level", "wrong-slug", "bad-uuid", "pre-entry"):
+            with self.subTest(mode=mode):
+                f = InputGuardFixture(self); self.healthy(f.observe()); f.jobs.mkdir(parents=True)
+                operation = f.provider.claim(f.operation()); result = f.stage(operation, 0); f.settle(operation, result)
+                path = Path(result.evidence["team_run_path"])
+                if mode == "foreign-cycle": bad = str(path).replace("a" * 32 + ".jobs", "b" * 32 + ".jobs")
+                elif mode == "lookalike": bad = str(path).replace("a" * 32 + ".jobs", "a" * 32 + ".jobs-lookalike")
+                elif mode == "traversal": bad = str(path.parent / ".." / path.parent.name / "team-run.json")
+                elif mode == "uri": bad = "file://" + str(path)
+                elif mode == "extra-level": bad = str(path.parent / "extra" / "team-run.json")
+                elif mode == "wrong-slug": bad = str(path).replace("atlas-work-item-work-123-", "atlas-work-item-other-")
+                elif mode == "bad-uuid": bad = str(path).replace("00000000000000000000000000000001", "unknown")
+                else: bad = str(path)
+                f.item["workflow_runs"][-1]["artifacts"]["team_run_path"] = bad; f.write_queue()
+                if mode == "pre-entry": f.frozen["source_snapshot"] = None; f.frozen["progress_by_item"].clear()
+                original = orchestrator._cycle_guard_read
+                def reader(target):
+                    if target == bad: raise AssertionError("inadmissible artifact target read")
+                    return original(target)
+                with patch.object(orchestrator, "_cycle_guard_read", reader):
+                    self.refused(f, "entry" if mode == "pre-entry" else "before_step")
+
+    def test_input_guard_owned_resume_held_progress_links_missing_and_safe_id_collision(self):
+        for mode in ("missing", "symlink", "ancestor-link", "wrong-run", "wrong-item-collision", "progress", "contract", "rework"):
+            with self.subTest(mode=mode):
+                f = InputGuardFixture(self); self.healthy(f.observe()); f.jobs.mkdir(parents=True)
+                operation = f.provider.claim(f.operation()); result = f.stage(operation, 0); f.settle(operation, result)
+                path = Path(result.evidence["team_run_path"])
+                if mode == "missing": path.unlink()
+                elif mode == "symlink": path.unlink(); path.symlink_to(f.plan)
+                elif mode == "ancestor-link":
+                    saved = path.parent.with_name("saved-invocation"); path.parent.rename(saved); path.parent.symlink_to(saved, target_is_directory=True)
+                elif mode in {"wrong-run", "wrong-item-collision"}:
+                    value = json.loads(path.read_text())
+                    if mode == "wrong-run": value["id"] = "foreign-logical-run"
+                    else:
+                        value["work_item_id"] = "work?123"
+                        self.assertEqual(orchestrator.atlas_work_items.safe_id(value["work_item_id"]), orchestrator.atlas_work_items.safe_id(f.source_id))
+                    path.write_text(json.dumps(value))
+                elif mode == "progress": f.frozen["progress_by_item"][f.source_id]["completed_roles"] = []
+                elif mode == "contract": f.item["workflow_runs"][-1]["contract_hash"] = "f" * 64; f.write_queue()
+                else: f.item["lifecycle"]["rework_count"] = 1; f.write_queue()
+                self.refused(f, "before_step")
+
+    def test_input_guard_canonical_paths_hardlinks_and_reference_declarations(self):
+        for mode in ("queue-link", "input-link", "checkout-alias", "input-hardlink", "undeclared-spec", "undeclared-plan", "deleted-closure", "duplicate-id"):
+            with self.subTest(mode=mode):
+                f = InputGuardFixture(self)
+                if mode == "queue-link":
+                    moved = f.root / "actual-queue.json"; f.queue.rename(moved); f.queue.symlink_to(moved)
+                elif mode == "input-link":
+                    moved = f.inputs_root / "actual-plan.md"; f.plan.rename(moved); f.plan.symlink_to(moved)
+                elif mode == "checkout-alias":
+                    alias = f.root / "execution-alias"; alias.symlink_to(f.execution, target_is_directory=True)
+                    f.item["scheduler"]["execution_repo"] = str(alias); f.pins["execution_checkouts"][0]["checkout_path"] = str(alias)
+                    f.write_queue(); f.repin()
+                elif mode == "input-hardlink":
+                    import os
+                    os.link(f.plan, f.inputs_root / "plan-hardlink.md")
+                elif mode == "undeclared-spec":
+                    f.pins["inputs"] = [row for row in f.pins["inputs"] if row["kind"] != "spec"]; f.write_pins()
+                elif mode == "undeclared-plan":
+                    f.pins["inputs"] = [row for row in f.pins["inputs"] if row["kind"] != "plan"]; f.write_pins()
+                elif mode == "deleted-closure": f.payload["work_items"].clear(); f.write_queue()
+                else: f.payload["work_items"].append(copy.deepcopy(f.item)); f.write_queue()
+                self.refused(f)
+
+    def test_input_guard_safe_git_ignores_external_helpers_and_ambient_configuration(self):
+        import os
+        from unittest.mock import patch
+        f = InputGuardFixture(self)
+        marker = f.root / "forbidden-helper-ran"
+        helper = f.root / "helper.sh"; helper.write_text("#!/bin/sh\ntouch '" + str(marker) + "'\nexit 1\n"); helper.chmod(0o755)
+        f.git(f.execution, "config", "core.fsmonitor", str(helper))
+        f.git(f.execution, "config", "diff.external", str(helper))
+        f.git(f.execution, "config", "core.hooksPath", str(helper))
+        with patch.dict(os.environ, {"GIT_DIR": "/unrelated", "GIT_WORK_TREE": "/unrelated", "GIT_EXTERNAL_DIFF": str(helper), "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": str(helper)}):
+            self.healthy(f.observe()); (f.execution / "a.txt").write_text("allowed change")
+            self.healthy(f.observe("before_step"))
+        self.assertFalse(marker.exists())
+
+    def test_input_guard_actual_adapter_provider_journal_five_stage_composition(self):
+        from unittest.mock import patch
+        f = InputGuardFixture(self)
+        limits = {"max_steps": 8, "max_claims": 7, "max_roles": 6, "role_max": 1, "cycle_seconds": 100,
+            "worker_timeout_seconds": 10, "worker_termination_grace_seconds": 0, "stop_file": str(f.root / "stop")}
+        inputs = {"queue_path": str(f.queue), "pins_path": str(f.pins_path), "pins_raw_sha256": f.frozen["pins_raw_sha256"],
+            "cycle_id": f.frozen["cycle_id"], "entry_monotonic": 0, "limits": limits, "admitted_item_ids": [f.source_id],
+            "progress_by_item": f.frozen["progress_by_item"]}
+        journal = orchestrator._CycleJournal(str(f.queue), f.pins, f.frozen["pins_raw_sha256"], limits,
+            cycle_id=f.frozen["cycle_id"], acknowledged_closures={})
+        calls = []
+        class Worker:
+            def run(self, operation, store_path, *, cancel_event):
+                self_number = len(calls); calls.append(operation.source_id)
+                return f.stage(operation, self_number)
+        class Cancellation:
+            def is_set(self): return False
+        initialized = False
+        def guard(checkpoint, operation):
+            nonlocal initialized
+            if checkpoint == "before_step" and not initialized:
+                self.assertTrue(journal._opened)
+                f.jobs.mkdir(); initialized = True
+            return f.observe(checkpoint, operation)
+        with patch.object(orchestrator.common, "read_config", side_effect=AssertionError("ambient config forbidden")):
+            result = orchestrator._run_bounded_cycle(inputs, provider=f.provider, worker_factory=lambda allowance: Worker(),
+                monotonic=lambda: 0, cancellation=Cancellation(), journal=journal, guard=guard)
+        self.assertFalse(result["unresolved"], result)
+        self.assertEqual(result["terminal_outcome"], "completed", result)
+        self.assertEqual(len(calls), 5)
+        self.assertIsNotNone(result["closure_witness"])
+        self.assertEqual(len(result["progress_by_item"][f.source_id]["completed_roles"]), 5)
+
+
+    def test_input_guard_exact_missing_file_scope_refuses_directory_and_link_substitution(self):
+        for mode in ("file", "directory", "ancestor-link"):
+            with self.subTest(mode=mode):
+                f = InputGuardFixture(self)
+                f.item["scheduler"]["write_scope"] = ["planned/new.py" if mode == "ancestor-link" else "new.py"]
+                f.write_queue(); f.repin(); self.healthy(f.observe())
+                if mode == "file":
+                    (f.execution / "new.py").write_text("new scoped file")
+                    self.healthy(f.observe("before_step"))
+                elif mode == "directory":
+                    (f.execution / "new.py").mkdir(); (f.execution / "new.py/extra.py").write_text("escaped descendant")
+                    self.refused(f, "before_step", reason="out_of_scope_change")
+                else:
+                    (f.execution / "planned").symlink_to(f.inputs_root, target_is_directory=True)
+                    self.refused(f, "before_step", reason="out_of_scope_change")
+
+    def test_input_guard_resume_metadata_barrier_precedes_declared_artifact_hash_read(self):
+        from unittest.mock import patch
+        for mode in ("contract", "rework", "newest-template", "missing-path"):
+            with self.subTest(mode=mode):
+                f = InputGuardFixture(self); path = f.declared_resume()
+                if mode == "contract": f.item["workflow_runs"][-1]["contract_hash"] = "f" * 64
+                elif mode == "rework": f.item["workflow_runs"][-1]["rework_count"] = 1
+                elif mode == "newest-template": f.item["workflow_runs"].append({"team_run": {"template_id": "foreign"}})
+                else: f.item["workflow_runs"][-1]["artifacts"] = {}
+                f.write_queue()
+                original = orchestrator._cycle_guard_read
+                def reader(target):
+                    if target == str(path): raise AssertionError("artifact read preceded resume metadata admission")
+                    return original(target)
+                with patch.object(orchestrator, "_cycle_guard_read", reader):
+                    self.refused(f)
+
+    def test_input_guard_pending_resume_evidence_and_optional_review_shape(self):
+        import atlas_workflows
+        for mode in ("pending", "malformed-nongate-review", "failed-goal", "dependency-gap"):
+            with self.subTest(mode=mode):
+                f = InputGuardFixture(self); path = f.declared_resume()
+                value = json.loads(path.read_text())
+                if mode == "pending":
+                    value["role_results"]["test-runner"] = atlas_workflows.TeamRunRoleResult("test-runner", "pending", {}).to_dict()
+                elif mode == "malformed-nongate-review":
+                    value["role_results"]["implementation"]["goal_review"] = {"unexpected": "malformed review"}
+                elif mode == "failed-goal":
+                    value["role_results"]["semantic-alignment"] = atlas_workflows.TeamRunRoleResult("semantic-alignment", "pending", {},
+                        goal_review={"verdict": "fail", "reason": "A stated acceptance condition remains unmet.", "evidence": ["A focused check failed."]}).to_dict()
+                else:
+                    value["role_results"] = {"test-runner": atlas_workflows.TeamRunRoleResult("test-runner", "complete",
+                        {name: "accepted evidence" for name in ("commands_run", "test_results", "coverage_or_gap_notes")}).to_dict()}
+                path.write_text(json.dumps(value))
+                template = atlas_workflows.load_team_template(f.template_path)
+                run = atlas_workflows.TeamRun.from_dict(value); run.refresh_status(template)
+                f.item["workflow_runs"][-1]["team_run"] = atlas_workflows.team_run_summary(template, run)
+                f.write_queue(); f.commit(f.execution); f.pins["execution_checkouts"][0]["head"] = f.head(f.execution); f.repin()
+                if mode == "pending":
+                    self.healthy(f.observe())
+                    self.assertEqual(f.frozen["progress_by_item"][f.source_id]["completed_roles"], ["implementation"])
+                else: self.refused(f)
+
+    def test_input_guard_raw_git_never_executes_clean_filter_or_hides_eol_changes(self):
+        for mode in ("filter", "eol"):
+            with self.subTest(mode=mode):
+                f = InputGuardFixture(self)
+                (f.execution / ".gitattributes").write_text("a.txt filter=guard-forbidden\n" if mode == "filter" else "a.txt text eol=lf\n")
+                f.commit(f.execution)
+                f.pins["execution_checkouts"][0]["head"] = f.head(f.execution); f.repin()
+                marker = f.root / "clean-filter-ran"
+                if mode == "filter":
+                    command = "touch '" + str(marker) + "'; cat"
+                    f.git(f.execution, "config", "filter.guard-forbidden.clean", command)
+                    f.git(f.execution, "config", "filter.guard-forbidden.required", "true")
+                    self.healthy(f.observe()); (f.execution / "a.txt").write_text("scoped replacement")
+                    self.healthy(f.observe("before_step")); self.assertFalse(marker.exists())
+                else:
+                    (f.execution / "a.txt").write_bytes((f.execution / "a.txt").read_bytes().replace(b"\n", b"\r\n"))
+                    self.refused(f)
+
+    def test_input_guard_admitted_complete_baseline_skips_actual_claim_and_worker(self):
+        f = InputGuardFixture(self); f.declared_resume(complete=True)
+        limits = {"max_steps": 2, "max_claims": 1, "max_roles": 1, "role_max": 1, "cycle_seconds": 100,
+            "worker_timeout_seconds": 10, "worker_termination_grace_seconds": 0, "stop_file": str(f.root / "stop")}
+        inputs = {"queue_path": str(f.queue), "pins_path": str(f.pins_path), "pins_raw_sha256": f.frozen["pins_raw_sha256"],
+            "cycle_id": f.frozen["cycle_id"], "entry_monotonic": 0, "limits": limits, "admitted_item_ids": [f.source_id],
+            "progress_by_item": f.frozen["progress_by_item"]}
+        journal = orchestrator._CycleJournal(str(f.queue), f.pins, f.frozen["pins_raw_sha256"], limits,
+            cycle_id=f.frozen["cycle_id"], acknowledged_closures={})
+        from unittest.mock import patch
+        class Cancellation:
+            def is_set(self): return False
+        def forbidden(*args, **kwargs): raise AssertionError("complete baseline must not claim or launch")
+        with patch.object(f.provider, "claim", forbidden):
+            result = orchestrator._run_bounded_cycle(inputs, provider=f.provider, worker_factory=forbidden,
+                monotonic=lambda: 0, cancellation=Cancellation(), journal=journal, guard=f.observe)
+        self.assertEqual(result["terminal_outcome"], "completed", result)
+        self.assertFalse(result["unresolved"])
+        self.assertEqual(result["counters"]["claims_reserved"], 0)
+        self.assertEqual(result["counters"]["roles_reserved"], 0)
+        self.assertEqual(len(result["progress_by_item"][f.source_id]["completed_roles"]), 5)
+
+    def test_input_guard_sizing_exact_worker_formula_and_unqualified_refusal(self):
+        import atlas_local_sizing
+        import atlas_workflows
+        for invalid in (False, True):
+            with self.subTest(invalid=invalid):
+                f = InputGuardFixture(self)
+                purposes = {"implementation": "implementation", "test-runner": "validation", "code-review": "review",
+                    "semantic-alignment": "goal-review", "evidence-rollup": "review"}
+                f.item["metadata"]["local_execution_v1"] = {"policy_id": "local-luna-unit-v1", "role_purposes": purposes,
+                    "changed_interfaces": ["one_file()"], "unresolved_questions": ["unresolved"] if invalid else [], "complexity_flags": []}
+                f.write_queue(); f.repin()
+                if invalid:
+                    self.refused(f)
+                else:
+                    self.healthy(f.observe())
+                    operation = f.operation(); template = atlas_workflows.load_team_template(f.template_path)
+                    sizing = atlas_local_sizing.qualify(operation.work_item_context,
+                        roles=[{"role_id": role.id, "goal_gate": role.goal_gate} for role in template.roles])
+                    self.assertEqual(sizing["status"], "qualified")
+                    expected = f.observe("before_claim", operation.to_dict())["trusted_expectation"]
+                    self.assertEqual(expected["contract_hash"], orchestrator.atlas_work_items.content_hash({"context": operation.work_item_context,
+                        "template": template.to_dict(), "local_sizing": sizing}))
+
+    def test_input_guard_entry_multi_item_initialization_has_no_partial_custody(self):
+        f = InputGuardFixture(self)
+        other = copy.deepcopy(f.item)
+        other.update(id="z-other", operation_id="operation:z-other", goal="A second admitted scoped goal")
+        other["scheduler"]["write_scope"] = ["b.txt"]
+        other["workflow_runs"] = [{"team_run": {"template_id": "foreign"}}]
+        f.payload["work_items"].append(other); f.pins["admitted_item_ids"] = sorted([f.source_id, "z-other"])
+        f.write_queue(); f.repin(); self.refused(f)
+        self.assertIsNone(f.frozen["source_snapshot"])
+        self.assertEqual(f.frozen["progress_by_item"], {})
+        other.pop("workflow_runs"); f.write_queue()
+        self.healthy(f.observe())
+        self.assertEqual(set(f.frozen["progress_by_item"]), {f.source_id, "z-other"})
+
+    def test_input_guard_later_context_shapes_and_snapshot_progress_custody(self):
+        for checkpoint in ("before_step", "before_claim", "after_claim", "after_worker"):
+            for mutation in (lambda f: f.frozen.update(cycle_id=True),
+                             lambda f: f.frozen["source_snapshot"].update(extra="hidden owner"),
+                             lambda f: f.frozen["progress_by_item"][f.source_id].update(extra="hidden owner"),
+                             lambda f: f.frozen["progress_by_item"].clear()):
+                with self.subTest(checkpoint=checkpoint, mutation=mutation):
+                    f = InputGuardFixture(self); self.healthy(f.observe()); mutation(f)
+                    operation = None if checkpoint == "before_step" else f.operation().to_dict()
+                    self.refused(f, checkpoint, operation)
+
+    def test_input_guard_file_template_mode_all_relevant_candidates_and_foreign_operation(self):
+        f = InputGuardFixture(self)
+        f.pins["template_source"] = {"mode": "file", "path": str(f.template_path), "candidates": [str(f.template_path)]}
+        f.write_pins(); self.healthy(f.observe())
+        self.healthy(f.observe("before_claim", f.operation().to_dict()))
+        foreign = f.operation().to_dict(); foreign["source_id"] = "foreign"
+        self.refused(f, "before_claim", foreign)
+        f = InputGuardFixture(self)
+        extra = f.templates / "unselected.json"
+        value = copy.deepcopy(f.template_value); value["id"] = "unselected-lifecycle"
+        extra.write_text(json.dumps(value))
+        f.extra_inputs.append(("team_template", extra)); f.pins["template_source"]["candidates"] = sorted([str(f.template_path), str(extra)])
+        f.repin(); self.healthy(f.observe()); extra.write_text(extra.read_text() + "\nchanged")
+        self.refused(f, "before_step")
+
 if __name__ == "__main__":
     unittest.main()

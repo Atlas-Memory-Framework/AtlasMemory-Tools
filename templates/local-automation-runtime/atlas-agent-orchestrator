@@ -1697,6 +1697,585 @@ def _run_bounded_cycle(inputs: dict, *, provider, worker_factory, monotonic,
             "progress_by_item": copy.deepcopy(accepted_progress), "failure": failure}
 
 
+def _cycle_guard_json(raw: bytes):
+    """Read strict JSON without permitting duplicate keys or nonfinite values."""
+    def pairs(rows):
+        result = {}
+        for key, value in rows:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    def constant(value):
+        raise ValueError("nonfinite JSON")
+
+    return json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=pairs,
+                      parse_constant=constant)
+
+
+def _cycle_guard_path(value: str, *, absolute: bool = True) -> tuple[str, ...]:
+    """Validate lexical paths before probing any selected target."""
+    if (type(value) is not str or not value or "\x00" in value or "\\" in value
+        or any(ch in value for ch in "*?[]:") or value.endswith("/")
+        or value.startswith("/") != absolute or value.startswith("~")):
+        raise ValueError("noncanonical guard path")
+    parts = value.split("/")[1:] if absolute else value.split("/")
+    if not parts or any(part in {"", ".", "..", ".git"} for part in parts):
+        raise ValueError("unsafe guard path component")
+    return tuple(parts)
+
+
+def _cycle_guard_open(path: str, *, directory: bool = False) -> int:
+    """Open each ancestor without following links; never adopt an alias."""
+    import stat
+    parts = _cycle_guard_path(path)
+    descriptor = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for index, part in enumerate(parts):
+            is_directory = index < len(parts) - 1 or directory
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            if is_directory:
+                flags |= os.O_DIRECTORY
+            next_descriptor = os.open(part, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = next_descriptor
+            observed = os.fstat(descriptor)
+            if is_directory:
+                if not stat.S_ISDIR(observed.st_mode):
+                    raise ValueError("guard ancestor is not a directory")
+            elif not stat.S_ISREG(observed.st_mode) or observed.st_nlink != 1:
+                raise ValueError("guard input is not a singly linked regular file")
+        returned, descriptor = descriptor, None
+        return returned
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def _cycle_guard_scope(checkout: str, relative: str, *, exact_file: bool) -> None:
+    """Refuse existing symlink ancestors and nonregular write targets."""
+    import stat
+    parts = _cycle_guard_path(relative, absolute=False)
+    descriptor = _cycle_guard_open(checkout, directory=True)
+    try:
+        for index, part in enumerate(parts):
+            try:
+                observed = os.stat(part, dir_fd=descriptor, follow_symlinks=False)
+            except FileNotFoundError:
+                return  # Remaining lexical components stay within the checkout.
+            if stat.S_ISLNK(observed.st_mode):
+                raise ValueError("write scope follows a symbolic link")
+            if index == len(parts) - 1:
+                if not stat.S_ISREG(observed.st_mode) and (exact_file or not stat.S_ISDIR(observed.st_mode)):
+                    raise ValueError("write scope names a nonregular target")
+            else:
+                next_descriptor = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=descriptor)
+                os.close(descriptor)
+                descriptor = next_descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _cycle_guard_read(path: str) -> bytes:
+    with os.fdopen(_cycle_guard_open(path), "rb") as stream:
+        return stream.read()
+
+
+def _cycle_guard_directory(path: str) -> None:
+    os.close(_cycle_guard_open(path, directory=True))
+
+
+def _cycle_guard_git(checkout: str, *arguments: str) -> bytes:
+    """Use local Git plumbing with external helpers and ambient config disabled."""
+    environment = {"PATH": os.defpath, "LC_ALL": "C", "HOME": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
+    return subprocess.run(["git", "--no-pager", "--literal-pathspecs", "-c", "core.fsmonitor=false",
+        "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null",
+        "-c", "diff.external=", "-c", "diff.renames=false", *arguments], cwd=checkout,
+        env=environment, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+
+
+def _cycle_guard_checkout(checkout: str, *, implementation_only: bool = False) -> tuple[str, dict, dict, set[str]]:
+    _cycle_guard_directory(checkout)
+    if _cycle_guard_git(checkout, "rev-parse", "--show-toplevel").decode().rstrip("\n") != checkout:
+        raise ValueError("checkout is an alias or nested directory")
+    head = _cycle_guard_git(checkout, "rev-parse", "--verify", "HEAD").decode().strip()
+    if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head) is None:
+        raise ValueError("checkout has no full HEAD")
+    path_filter = ["--", "templates/local-automation-runtime"] if implementation_only else []
+    if implementation_only:
+        _cycle_guard_directory(checkout + "/templates/local-automation-runtime")
+    tree, index = {}, {}
+    for row in _cycle_guard_git(checkout, "ls-tree", "-r", "-z", "HEAD", *path_filter).split(b"\0"):
+        if not row:
+            continue
+        metadata, raw_path = row.split(b"\t", 1)
+        mode, kind, oid = metadata.decode().split()
+        path = os.fsdecode(raw_path)
+        _cycle_guard_path(path, absolute=False)
+        tree[path] = (mode, oid)
+    for row in _cycle_guard_git(checkout, "ls-files", "--stage", "-z", *path_filter).split(b"\0"):
+        if not row:
+            continue
+        metadata, raw_path = row.split(b"\t", 1)
+        mode, oid, stage = metadata.decode().split()
+        path = os.fsdecode(raw_path)
+        _cycle_guard_path(path, absolute=False)
+        if stage != "0" or path in index:
+            raise ValueError("unresolved index")
+        index[path] = (mode, oid)
+    # Compare raw blobs rather than porcelain status: status/diff may invoke a
+    # repository clean filter or hide raw-byte changes through EOL conversion.
+    # --no-filters never runs a filter, textconv, diff driver or fsmonitor.
+    import stat
+    changes = {path for path in set(tree) | set(index) if tree.get(path) != index.get(path)}
+    for path, (mode, oid) in index.items():
+        _cycle_guard_scope(checkout, path, exact_file=True)
+        try:
+            observed = os.stat(checkout + "/" + path, follow_symlinks=False)
+        except FileNotFoundError:
+            changes.add(path)
+            continue
+        if not stat.S_ISREG(observed.st_mode) or observed.st_nlink != 1:
+            raise ValueError("nonregular execution entry")
+        raw_oid = _cycle_guard_git(checkout, "hash-object", "--no-filters", "--", path).decode().strip()
+        if raw_oid != oid or bool(observed.st_mode & 0o111) != (mode == "100755"):
+            changes.add(path)
+    # Include ignored untracked files too: ignore rules grant no write authority.
+    changes.update(os.fsdecode(row) for row in _cycle_guard_git(checkout, "ls-files", "--others", "-z", *path_filter).split(b"\0") if row)
+    for path in changes:
+        _cycle_guard_path(path, absolute=False)
+    return head, tree, index, changes
+
+
+def _cycle_guard_changes(checkout: str, tree: dict, index: dict, paths: set[str]) -> list[dict]:
+    """Hash only paths whose membership has already passed entry/scope admission."""
+    rows = []
+    for path in sorted(paths):
+        before, staged = tree.get(path), index.get(path)
+        if any(record is not None and record[0] not in {"100644", "100755"} for record in (before, staged)):
+            raise ValueError("nonregular Git entry")
+        index_bytes = None if staged is None else _cycle_guard_git(checkout, "cat-file", "blob", staged[1])
+        try:
+            worktree_bytes = _cycle_guard_read(checkout + "/" + path)
+        except FileNotFoundError:
+            worktree_bytes = None
+        index_state = ("untracked" if before is None and staged is None else "deleted" if staged is None
+                       else "added" if before is None else "unchanged" if before == staged else "modified")
+        worktree_state = ("deleted" if worktree_bytes is None else "untracked" if staged is None
+                          else "unchanged" if worktree_bytes == index_bytes else "modified")
+        if index_state == "deleted" and worktree_bytes is not None:
+            raise ValueError("deleted index has a conflicting untracked replacement")
+        # Worktree mode changes are modifications even when content is identical.
+        if staged is not None and worktree_bytes is not None:
+            executable = bool(os.stat(checkout + "/" + path, follow_symlinks=False).st_mode & 0o111)
+            if executable != (staged[0] == "100755"):
+                worktree_state = "modified"
+        rows.append({"path": path, "index_sha256": None if index_bytes is None else hashlib.sha256(index_bytes).hexdigest(),
+            "worktree_sha256": None if worktree_bytes is None else hashlib.sha256(worktree_bytes).hexdigest(),
+            "index_state": index_state, "worktree_state": worktree_state})
+    return rows
+
+
+def _cycle_guard_project(item: dict, by_id: dict) -> dict:
+    # Projection precedence is the accepted provider's. Readiness stays with the
+    # provider; computing immutable inputs must not probe Azure/config discovery.
+    class Projection(atlas_work_items.AtlasWorkItemOperationProvider):
+        def blockers(self, item, by_id):
+            return []
+    return Projection.__new__(Projection).project(item, by_id).to_dict()
+
+
+def _cycle_guard_immutable(operation: dict, depends_on: list[str]) -> dict:
+    context = copy.deepcopy(operation["work_item_context"])
+    for key in ("write_scope", "depends_on"):
+        if key in context:
+            context[key] = sorted(set(context[key]))
+    scheduling = {key: copy.deepcopy(operation["metadata"].get(key)) for key in (
+        "priority", "parallel_group", "critical_path_rank", "combine_policy", "validation_tier",
+        "workflow_kind", "team_template", "required_outputs")}
+    scheduling["priority"] = atlas_work_items.priority_value(scheduling["priority"], operation["labels"])
+    return {key: operation[key] for key in ("source_id", "operation_id", "source_type", "title", "target_repo",
+        "execution_repo", "base_branch")} | {"write_scope": sorted(set(operation["write_scope"])),
+        "depends_on": sorted(set(depends_on)), "context": context, "scheduling": scheduling}
+
+
+def _cycle_guard_selectors(pins: dict, templates: list, registry) -> dict:
+    """Derive worker selectors solely from declared, already-pinned inputs.
+
+    The caller checks candidate/cardinality/path/digest barriers first. This
+    routine does not read instruction contents. B5 can reuse the same derivation.
+    """
+    inputs = pins["inputs"]
+    configurations = [row["path"] for row in inputs if row["kind"] == "role_command_config"]
+    registries = [row["path"] for row in inputs if row["kind"] == "registry"]
+    if len(configurations) != 1 or len(registries) > 1:
+        raise ValueError("ambiguous explicit selectors")
+    instructions = {row["path"] for row in inputs if row["kind"] == "agent_instruction"}
+    relative_refs, absolute_refs = set(), set()
+    for template in templates:
+        for role in template.roles:
+            resolved = registry.resolve(role.agent_ref) if registry is not None else None
+            if resolved is not None:
+                if resolved.source:
+                    _cycle_guard_path(resolved.source)
+                    if resolved.source not in instructions:
+                        raise ValueError("undeclared registry instruction")
+                continue
+            ref = role.agent_ref
+            if ":" in ref:
+                raise ValueError("unresolved URI agent reference")
+            if ref.endswith(".md") or "/" in ref:
+                if ref.startswith("/"):
+                    _cycle_guard_path(ref)
+                    if ref not in instructions:
+                        raise ValueError("undeclared absolute instruction")
+                    absolute_refs.add(ref)
+                else:
+                    _cycle_guard_path(ref, absolute=False)
+                    relative_refs.add(ref)
+    roots = None
+    for ref in sorted(relative_refs):
+        suffix = _cycle_guard_path(ref, absolute=False)
+        candidates = set()
+        for instruction in instructions:
+            parts = _cycle_guard_path(instruction)
+            if len(parts) > len(suffix) and parts[-len(suffix):] == suffix:
+                candidates.add("/" + "/".join(parts[:-len(suffix)]))
+        roots = candidates if roots is None else roots & candidates
+    if relative_refs:
+        if len(roots) != 1:
+            raise ValueError("relative instructions lack one common declared root")
+        agent_root = next(iter(roots))
+    else:
+        agent_root = str(Path(pins["queue_path"]).parent) if absolute_refs else None
+    if agent_root is not None:
+        _cycle_guard_directory(agent_root)
+    return {"command_config": configurations[0], "templates_dir": pins["template_source"]["path"],
+        "agent_registry_path": registries[0] if registries else None, "agent_root": agent_root}
+
+
+def _cycle_guard_expected(operation: dict, template) -> dict:
+    import atlas_local_sizing
+    sizing = {}
+    context = operation["work_item_context"]
+    if "local_execution_v1" in context:
+        sizing = atlas_local_sizing.qualify(context, roles=[{"role_id": role.id, "goal_gate": role.goal_gate}
+                                                         for role in template.roles])
+        if sizing["status"] != "qualified":
+            raise ValueError("unqualified local execution")
+    payload = {"context": context, "template": template.to_dict()}
+    if sizing:
+        payload["local_sizing"] = sizing
+    request = operation["metadata"].get("workflow_kind") or ""
+    expected = {"source_type": operation["source_type"], "source_id": operation["source_id"],
+        "operation_id": operation["operation_id"], "work_item_id": operation["source_id"],
+        "template_id": template.id, "template_workflow_kind": template.workflow_kind,
+        "request_workflow_kind": request, "roles": [{"role_id": role.id, "required_outputs": list(role.must_produce),
+            "consumes": list(role.consumes), "goal_gate": role.goal_gate} for role in template.roles],
+        "goal_required": template.workflow_kind in {"work-item", "review"} or request in {"work-item", "review"}
+                         or any(role.goal_gate for role in template.roles),
+        "context_hash": atlas_work_items.content_hash(context), "contract_hash": atlas_work_items.content_hash(payload)}
+    _bounded_result_assessment({}, expected | {"run_id": None, "completed_roles_before": []})
+    if expected["goal_required"] and (not any(context.get(key) for key in ("goal", "objective", "description", "body", "task"))
+                                      or not context.get("acceptance_criteria")):
+        raise ValueError("goal workflow lacks substantive context")
+    return expected
+
+
+def _cycle_guard_resume(item: dict, operation: dict, template, expected: dict, pins: dict,
+                       frozen: dict, checkpoint: str) -> dict:
+    import atlas_workflows
+    held = None if checkpoint == "entry" else frozen["progress_by_item"][operation["source_id"]]
+    runs = item.get("workflow_runs") if type(item.get("workflow_runs")) is list else []
+    for record in reversed(runs):
+        if type(record) is not dict:
+            continue
+        summary = record.get("team_run")
+        if type(summary) is not dict:
+            raise ValueError("malformed resumable summary")
+        if (summary.get("template_id") != template.id or record.get("contract_hash") != expected["contract_hash"]
+            or type(record.get("rework_count", 0)) is not int
+            or record.get("rework_count", 0) != operation["metadata"].get("rework_count", 0)):
+            if expected["goal_required"]:
+                raise ValueError("resume contract or rework changed")
+            continue
+        path = record.get("artifacts", {}).get("team_run_path") if type(record.get("artifacts")) is dict else None
+        _cycle_guard_path(path)
+        declared = next((row for row in pins["inputs"] if row["kind"] == "entry_file" and row["path"] == path), None)
+        if declared is None:
+            if held is None or held["run_id"] is None:
+                raise ValueError("undeclared pre-entry resume artifact")
+            queue = Path(pins["queue_path"])
+            root = queue.parent / ".atlas-supervisor" / hashlib.sha256(str(queue).encode("utf-8")).hexdigest() / (frozen["cycle_id"] + ".jobs")
+            parts = Path(path).parts
+            prefix = "atlas-work-item-" + atlas_work_items.safe_id(operation["source_id"]) + "-"
+            if (len(parts) != len(root.parts) + 2 or tuple(parts[:-2]) != root.parts
+                or not parts[-2].startswith(prefix) or re.fullmatch(r"[0-9a-f]{32}", parts[-2][len(prefix):]) is None
+                or parts[-1] != "team-run.json"):
+                raise ValueError("resume artifact is outside the held invocation root")
+        # Admission above precedes even an existence check on a selected target.
+        raw = _cycle_guard_read(path)
+        if declared is not None and hashlib.sha256(raw).hexdigest() != declared["sha256"]:
+            raise ValueError("declared resume artifact drift")
+        value = _cycle_guard_json(raw)
+        if (type(value) is not dict or set(value) != {"id", "template_id", "work_item_id", "status", "created_at", "role_results"}
+            or any(type(value[key]) is not str or not value[key].strip() for key in ("id", "template_id", "work_item_id", "status", "created_at"))
+            or value["template_id"] != template.id or value["work_item_id"] != operation["source_id"]
+            or value["status"] not in {"running", "complete"} or type(value["role_results"]) is not dict):
+            raise ValueError("invalid loaded resume identity")
+        roles = {role.id: role for role in template.roles}
+        for role_id, result in value["role_results"].items():
+            if (role_id not in roles or type(result) is not dict
+                or set(result) != {"role_id", "status", "outputs", "evidence", "notes", "contract_issues", "goal_review"}
+                or result["role_id"] != role_id or result["status"] not in {"complete", "pending", "running", "dry-run"}
+                or type(result["outputs"]) is not dict or not set(result["outputs"]).issubset(roles[role_id].must_produce)
+                or any(type(output) is not str for output in result["outputs"].values())
+                or type(result["notes"]) is not str or type(result["evidence"]) is not list
+                or any(type(entry) is not str or not entry.strip() for entry in result["evidence"])
+                or result["contract_issues"] != [] or type(result["contract_issues"]) is not list
+                or (result["goal_review"] is not None and atlas_workflows.goal_review_issues(result["goal_review"]))):
+                raise ValueError("invalid loaded role evidence")
+        run = atlas_workflows.TeamRun.from_dict(value)
+        completed = sorted(role.id for role in template.roles
+                           if atlas_workflows.role_result_satisfies_outputs(role, run.role_results.get(role.id)))
+        if (any(result["status"] == "complete" and role_id not in completed for role_id, result in value["role_results"].items())
+            or any(roles[role_id].goal_gate and result["goal_review"] is not None
+                   and (atlas_workflows.goal_review_issues(result["goal_review"]) or result["goal_review"].get("verdict") != "pass")
+                   for role_id, result in value["role_results"].items())
+            or any(not set(roles[role_id].consumes).issubset(completed) for role_id in completed)):
+            raise ValueError("resume outputs or dependency/goal evidence fail satisfaction")
+        run.refresh_status(template)
+        if run.status != value["status"] or atlas_workflows.team_run_summary(template, run) != summary:
+            raise ValueError("loaded run disagrees with stored summary")
+        progress = {"run_id": run.id, "completed_roles": completed}
+        if held is not None and progress != held:
+            raise ValueError("resume disagrees with held accepted progress")
+        _bounded_result_assessment({}, expected | {"run_id": run.id, "completed_roles_before": completed})
+        return progress
+    progress = {"run_id": None, "completed_roles": []}
+    if held is not None and held != progress:
+        raise ValueError("held resume run disappeared")
+    return progress
+
+
+def _observe_cycle_inputs(pins: dict, frozen: dict, checkpoint: str, operation: dict | None) -> dict:
+    """Observe local declared inputs; install trust only after complete entry validation."""
+    import atlas_workflows
+    frame = {"changed": False, "reason": None, "head_changed": False, "trusted_expectation": None}
+    reason = "input_changed"
+    try:
+        if (type(frozen) is not dict or set(frozen) != {"pins_path", "pins_raw_sha256", "cycle_id", "source_snapshot", "progress_by_item"}
+            or type(frozen["cycle_id"]) is not str or re.fullmatch(r"[0-9a-f]{32}", frozen["cycle_id"]) is None
+            or type(frozen["pins_raw_sha256"]) is not str or re.fullmatch(r"[0-9a-f]{64}", frozen["pins_raw_sha256"]) is None
+            or type(frozen["progress_by_item"]) is not dict
+            or checkpoint not in {"entry", "before_step", "before_claim", "after_claim", "after_worker"}
+            or (operation is None) != (checkpoint in {"entry", "before_step"})):
+            raise ValueError("invalid guard call context")
+        raw_pins = _cycle_guard_read(frozen["pins_path"])
+        if hashlib.sha256(raw_pins).hexdigest() != frozen["pins_raw_sha256"] or _decode_cycle_pins(raw_pins) != pins:
+            raise ValueError("pins raw bytes or decoded object changed")
+        snapshot = frozen["source_snapshot"]
+        if checkpoint == "entry":
+            if snapshot is not None or frozen["progress_by_item"]:
+                raise ValueError("entry initialization is not fresh")
+        elif (type(snapshot) is not dict or set(snapshot) != {"input_digests", "template_candidates", "runtime_head", "execution_heads",
+                "entry_changes", "immutable_inputs", "expected_static"}
+              or set(frozen["progress_by_item"]) != set(pins["admitted_item_ids"])):
+            raise ValueError("missing complete held snapshot/progress")
+        for progress in frozen["progress_by_item"].values():
+            if (type(progress) is not dict or set(progress) != {"run_id", "completed_roles"}
+                or (progress["run_id"] is not None and (type(progress["run_id"]) is not str or not progress["run_id"].strip()))
+                or type(progress["completed_roles"]) is not list
+                or any(type(role) is not str or not role.strip() for role in progress["completed_roles"])
+                or progress["completed_roles"] != sorted(set(progress["completed_roles"]))
+                or (progress["run_id"] is None and progress["completed_roles"])):
+                raise ValueError("invalid held progress")
+        registries = [row for row in pins["inputs"] if row["kind"] == "registry"]
+        if len(registries) > 1:
+            raise ValueError("multiple declared registries")
+        source = pins["template_source"]
+        if source["mode"] == "directory":
+            _cycle_guard_directory(source["path"])
+            candidates = sorted(str(Path(source["path"]) / name) for name in os.listdir(source["path"]) if name.endswith(".json"))
+        else:
+            candidates = [source["path"]]
+        # No template contents are touched until the COMPLETE name/type barrier passes.
+        if candidates != source["candidates"]:
+            raise ValueError("template candidate membership changed")
+        for path in candidates:
+            os.close(_cycle_guard_open(path))
+        input_by_path = {row["path"]: row for row in pins["inputs"]}
+        data, digests = {}, {}
+        def read_input(path):
+            if path not in input_by_path:
+                raise ValueError("undeclared referenced input")
+            raw = _cycle_guard_read(path)
+            actual = hashlib.sha256(raw).hexdigest()
+            if actual != input_by_path[path]["sha256"]:
+                raise ValueError("pinned input digest drift")
+            data[path], digests[path] = raw, actual
+            return raw
+        templates = []
+        for path in candidates:
+            template = atlas_workflows.TeamTemplate.from_dict(_cycle_guard_json(read_input(path)))
+            if template.validate():
+                raise ValueError("invalid pinned template")
+            templates.append(template)
+        registry = None
+        if registries:
+            registry_value = _cycle_guard_json(read_input(registries[0]["path"]))
+            if type(registry_value) is not dict:
+                raise ValueError("invalid registry")
+            registry = atlas_workflows.AgentRegistry.from_dict(registry_value)
+        queue_value = _cycle_guard_json(_cycle_guard_read(pins["queue_path"]))
+        if type(queue_value) is list:
+            items = queue_value
+        elif type(queue_value) is dict:
+            items = queue_value.get("work_items", queue_value.get("items", []))
+            if type(items) is dict:
+                items = [{"id": key, **value} if type(value) is dict else {"id": key, "value": value} for key, value in items.items()]
+        else:
+            raise ValueError("invalid queue")
+        if type(items) is not list or any(type(item) is not dict for item in items):
+            raise ValueError("invalid queue items")
+        by_id = {atlas_work_items.item_id(item): item for item in items}
+        if len(by_id) != len(items) or any(not key for key in by_id):
+            raise ValueError("ambiguous queue source identity")
+        operation_ids = [str(item.get("operation_id") or "atlas-work-item:" + atlas_work_items.item_id(item)) for item in items]
+        if len(set(operation_ids)) != len(operation_ids):
+            raise ValueError("ambiguous queue operation identity")
+        closure = {row["item_id"]: row for row in pins["item_closure"]}
+        projected, immutable, expected_static, selected = {}, {}, {}, {}
+        scopes = {row["checkout_path"]: set() for row in pins["execution_checkouts"]}
+        for source_id, row in closure.items():
+            if source_id not in by_id:
+                raise ValueError("closure item missing")
+            item = by_id[source_id]
+            current = _cycle_guard_project(item, by_id)
+            scheduler = item.get("scheduler") if type(item.get("scheduler")) is dict else {}
+            dependencies = sorted(set(atlas_work_items.list_value(scheduler.get("depends_on") or item.get("depends_on"))))
+            if (current["source_id"] != source_id or current["operation_id"] != row["operation_id"]
+                or current["execution_repo"] != row["execution_checkout"] or dependencies != row["depends_on"]):
+                raise ValueError("closure identity or dependency changed")
+            value = _cycle_guard_immutable(current, dependencies)
+            if atlas_work_items.content_hash(value) != row["immutable_sha256"]:
+                raise ValueError("immutable queue instructions changed")
+            projected[source_id], immutable[source_id] = current, value
+            context = current["work_item_context"]
+            references = [(context.get("spec_path"), "spec", context.get("spec_hash"))]
+            plan = context.get("source_plan")
+            if type(plan) is dict:
+                references.append((plan.get("path"), "plan", plan.get("hash")))
+            for path, kind, expected_hash in references:
+                if path is not None:
+                    _cycle_guard_path(path)
+                    declaration = input_by_path.get(path)
+                    if declaration is None or declaration["kind"] != kind or (expected_hash and expected_hash != declaration["sha256"]):
+                        raise ValueError("undeclared or unbound plan/spec")
+            if source_id not in pins["admitted_item_ids"]:
+                continue
+            if not current["write_scope"]:
+                raise ValueError("empty admitted write scope")
+            for scope in current["write_scope"]:
+                try:
+                    _cycle_guard_scope(current["execution_repo"], scope, exact_file=True)
+                except ValueError:
+                    if checkpoint != "entry":
+                        reason = "out_of_scope_change"
+                    raise
+                scopes[current["execution_repo"]].add(scope)
+            template = atlas_workflows.select_team_template_for_work_item(templates, item)
+            if template is None:
+                raise ValueError("no pinned selected workflow")
+            selected[source_id] = template
+            expected_static[source_id] = _cycle_guard_expected(current, template)
+        if len({op["operation_id"] for op in projected.values()}) != len(projected):
+            raise ValueError("duplicate operation identities")
+        selectors = _cycle_guard_selectors(pins, list(selected.values()), registry)
+        # A selected record's contract/rework/path admission precedes ANY read
+        # of that artifact, including generic entry_file hashing and Git reads.
+        progress = {}
+        for source_id in pins["admitted_item_ids"]:
+            progress[source_id] = _cycle_guard_resume(by_id[source_id], projected[source_id], selected[source_id],
+                expected_static[source_id], pins, frozen, checkpoint)
+        for path in input_by_path:
+            if path not in data:
+                read_input(path)
+        # Exercise the accepted resolver only after all possible instruction reads
+        # have passed declaration, selector, no-follow and digest admission.
+        for template in selected.values():
+            for role in template.roles:
+                atlas_workflows.resolve_role_agent(role, registry=registry, agent_root=selectors["agent_root"])
+        runtime = pins["runtime"]["checkout_path"]
+        runtime_head, runtime_tree, runtime_index, runtime_changes = _cycle_guard_checkout(runtime, implementation_only=True)
+        if any(record[0] not in {"100644", "100755"} for entries in (runtime_tree, runtime_index)
+               for path, record in entries.items() if path.startswith("templates/local-automation-runtime/")):
+            raise ValueError("runtime implementation contains a nonregular Git entry")
+        frame["head_changed"] = runtime_head != pins["runtime"]["head"]
+        if any(path == "templates/local-automation-runtime" or path.startswith("templates/local-automation-runtime/") for path in runtime_changes):
+            raise ValueError("runtime implementation is dirty")
+        heads, entry_changes = {}, {}
+        for checkout in pins["execution_checkouts"]:
+            path = checkout["checkout_path"]
+            head, tree, index, changed_paths = _cycle_guard_checkout(path)
+            heads[path] = head
+            frame["head_changed"] |= head != checkout["head"]
+            entry = checkout["entry_changes"] if checkpoint == "entry" else snapshot["entry_changes"][path]
+            entry_paths = {row["path"] for row in entry}
+            if checkpoint == "entry" and changed_paths != entry_paths:
+                raise ValueError("unexpected entry changes")
+            committed = set()
+            if head != checkout["head"]:
+                committed = {os.fsdecode(value) for value in _cycle_guard_git(path, "diff", "--no-ext-diff", "--no-textconv",
+                    "--no-renames", "--name-only", "-z", checkout["head"], head).split(b"\0") if value}
+            for changed in (changed_paths - entry_paths) | committed:
+                _cycle_guard_path(changed, absolute=False)
+                if not any(changed == scope for scope in scopes[path]):
+                    reason = "out_of_scope_change"
+                    raise ValueError("change escaped admitted write scope")
+            observed = _cycle_guard_changes(path, tree, index, changed_paths)
+            if checkpoint == "entry":
+                if observed != entry:
+                    raise ValueError("entry layer state/digest mismatch")
+                entry_changes[path] = observed
+            else:
+                for old in entry:
+                    now = next((row for row in observed if row["path"] == old["path"]), None)
+                    if now != old and not any(old["path"] == scope for scope in scopes[path]):
+                        reason = "out_of_scope_change"
+                        raise ValueError("pre-existing change drifted outside scope")
+                entry_changes[path] = copy.deepcopy(entry)
+        if frame["head_changed"]:
+            raise ValueError("pinned HEAD changed")
+        observed_snapshot = {"input_digests": digests, "template_candidates": candidates,
+            "runtime_head": runtime_head, "execution_heads": heads, "entry_changes": entry_changes,
+            "immutable_inputs": immutable, "expected_static": expected_static}
+        if checkpoint != "entry" and observed_snapshot != snapshot:
+            raise ValueError("held source snapshot changed")
+        if operation is not None:
+            if (type(operation) is not dict or operation.get("source_id") not in pins["admitted_item_ids"]
+                or set(operation) != set(projected[operation["source_id"]])):
+                raise ValueError("operation does not belong to the admitted cycle")
+            source_id = operation["source_id"]
+            if _cycle_guard_immutable(operation, closure[source_id]["depends_on"]) != immutable[source_id]:
+                raise ValueError("held operation immutable inputs changed")
+            frame["trusted_expectation"] = copy.deepcopy(expected_static[source_id]) | {
+                "run_id": progress[source_id]["run_id"], "completed_roles_before": list(progress[source_id]["completed_roles"])}
+            _bounded_result_assessment({}, frame["trusted_expectation"])
+        if checkpoint == "entry":
+            # All observations and validations precede either custody mutation.
+            installed_snapshot, installed_progress = copy.deepcopy(observed_snapshot), copy.deepcopy(progress)
+            frozen["progress_by_item"].update(installed_progress)
+            frozen["source_snapshot"] = installed_snapshot
+        return copy.deepcopy(frame)
+    except (ValueError, TypeError, KeyError, AttributeError, OSError, subprocess.SubprocessError, UnicodeError, RecursionError):
+        return {"changed": True, "reason": reason, "head_changed": frame["head_changed"], "trusted_expectation": None}
+
+
 def target_repos(path: str | None) -> list[str]:
     repo_file = common.RUNTIME_DIR / (path or "repos.txt")
     repos: list[str] = []
