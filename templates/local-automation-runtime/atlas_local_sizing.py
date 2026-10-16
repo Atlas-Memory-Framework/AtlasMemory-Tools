@@ -8,7 +8,10 @@ names a file.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import PurePosixPath
+from types import MappingProxyType
 from typing import Any
 
 
@@ -58,6 +61,101 @@ FIXED_PURPOSES = {
     "goal-review": "goal-review",
 }
 
+_SUPERVISOR_ROLES = tuple(
+    MappingProxyType(record)
+    for record in (
+        {"role_id": "implementation", "purpose": "implementation", "goal_gate": False},
+        {"role_id": "test-runner", "purpose": "validation", "goal_gate": False},
+        {"role_id": "code-review", "purpose": "review", "goal_gate": False},
+        {"role_id": "semantic-alignment", "purpose": "goal-review", "goal_gate": True},
+        {"role_id": "evidence-rollup", "purpose": "review", "goal_gate": False},
+    )
+)
+_SUPERVISOR_EVIDENCE = (
+    MappingProxyType({
+        "artifact": "supervisor-contract-refinement/scoped-delta-review-v3.json",
+        "sha256": "42e31cc2d2d0cbc4aea1ddcca357623348c2f6f33f9cbe0402d7346b2a4257fe",
+    }),
+    MappingProxyType({
+        "artifact": "supervisor-contract-refinement/integration-packets.json",
+        "sha256": "7f8f7db7f88cc3a75c677e3d447503a841dfcda46f144fa10889cb9c23f6ee8a",
+    }),
+    MappingProxyType({
+        "artifact": "team-templates/work-item-change-lifecycle.json",
+        "sha256": "bc09a362694d095028aa81498ba7a989051944a1a6505144783cfa019253912a",
+    }),
+)
+_SUPERVISOR_PACKAGE_HASH = "0434971c4ba97f040faec06de295066e59626d02404234367f2e515f7d284ac4"
+_SUPERVISOR_FOUNDATION = "6312a26a149a2c1d5d929a6846db6608757a45ea"
+_SUPERVISOR_ROUTING_REVISION = "supervisor-stronger-source-v1"
+_SUPERVISOR_AMENDMENT_SHA256 = "e89402513a3eb784df37a2cef48fcc7ae62bb00ca919560134e15b3c1cad288b"
+
+# Exact whole-context hashes from the accepted provider.project projections.
+# These entries only admit the known complexity disposition; they do not grant
+# effect authority or change the fixed routes.
+REVIEWED_SUPERVISOR_PACKETS_V1 = MappingProxyType({
+    "DU-01-02/A3": MappingProxyType({
+        "context_sha256": "aa1b6b258b9e0b22474c5a73930837cfa9c0347ba987df03e7f39b128832174a",
+        "package_hash": _SUPERVISOR_PACKAGE_HASH,
+        "complexity_flags": ("cross_component_protocol",),
+        "roles": _SUPERVISOR_ROLES,
+        "foundation_source_commit": _SUPERVISOR_FOUNDATION,
+        "review_evidence": _SUPERVISOR_EVIDENCE,
+    }),
+    "DU-01-02/B3": MappingProxyType({
+        "context_sha256": "add63379ab81719163a2b4af69978fb75b1ec041bdfda17687a5a74b10247dde",
+        "package_hash": _SUPERVISOR_PACKAGE_HASH,
+        "complexity_flags": ("cross_component_protocol", "security_or_authority"),
+        "roles": _SUPERVISOR_ROLES,
+        "foundation_source_commit": _SUPERVISOR_FOUNDATION,
+        "review_evidence": _SUPERVISOR_EVIDENCE,
+    }),
+    "DU-01-02/B4": MappingProxyType({
+        "context_sha256": "a6df18d1ff42555524c423f3a00b642ac531aab4bbd757ee085b707bc3128225",
+        "package_hash": _SUPERVISOR_PACKAGE_HASH,
+        "complexity_flags": ("security_or_authority",),
+        "roles": _SUPERVISOR_ROLES,
+        "foundation_source_commit": _SUPERVISOR_FOUNDATION,
+        "review_evidence": _SUPERVISOR_EVIDENCE,
+    }),
+    "DU-01-02/B5": MappingProxyType({
+        "context_sha256": "e5201c9d2afe7d994a11d36475adb1262448378991d7cc4fe67c2d037a985ad1",
+        "package_hash": _SUPERVISOR_PACKAGE_HASH,
+        "complexity_flags": ("cross_component_protocol", "security_or_authority"),
+        "roles": _SUPERVISOR_ROLES,
+        "foundation_source_commit": _SUPERVISOR_FOUNDATION,
+        "review_evidence": _SUPERVISOR_EVIDENCE,
+    }),
+})
+
+
+def _reviewed_supervisor_packet(context: dict[str, Any]) -> tuple[Any, bool]:
+    package_id = context.get("package_id")
+    if not isinstance(package_id, str):
+        return None, False
+    packet = REVIEWED_SUPERVISOR_PACKETS_V1.get(package_id)
+    if packet is None:
+        return None, False
+    try:
+        encoded = json.dumps(
+            context, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+        ).encode("utf-8")
+    except (TypeError, ValueError, UnicodeError, RecursionError):
+        return packet, False
+    context_digest = hashlib.sha256(encoded).hexdigest()
+    contract = context.get("local_execution_v1")
+    expected_purposes = {
+        role["role_id"]: role["purpose"] for role in packet["roles"]
+    }
+    exact = (
+        context_digest == packet["context_sha256"]
+        and context.get("package_hash") == packet["package_hash"]
+        and isinstance(contract, dict)
+        and contract.get("complexity_flags") == list(packet["complexity_flags"])
+        and contract.get("role_purposes") == expected_purposes
+    )
+    return packet, exact
+
 
 def _strings(value: Any, field: str, reasons: list[str]) -> list[str] | None:
     if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
@@ -87,7 +185,12 @@ def _file_path(value: str) -> bool:
     )
 
 
-def _role_records(roles: list[dict[str, Any]] | None, reasons: list[str]) -> list[dict[str, Any]]:
+def _role_records(
+    roles: list[dict[str, Any]] | None,
+    reasons: list[str],
+    *,
+    strict_aliases: bool = False,
+) -> list[dict[str, Any]]:
     if roles is None:
         return []
     if not isinstance(roles, list):
@@ -99,10 +202,16 @@ def _role_records(roles: list[dict[str, Any]] | None, reasons: list[str]) -> lis
         if not isinstance(role, dict):
             reasons.append("each role must be an object")
             continue
+        # Preserve the longstanding key-presence precedence for ordinary work:
+        # a present role_id wins even when its value is None or conflicts with id.
         role_id = role.get("role_id", role.get("id"))
+        if strict_aliases and "role_id" in role and "id" in role and role["role_id"] != role["id"]:
+            reasons.append("role_id and id aliases must agree")
+            continue
         if not isinstance(role_id, str) or not role_id.strip():
             reasons.append("each role must have a nonblank role_id or id")
             continue
+        original_role_id = role_id
         role_id = role_id.strip()
         if role_id in seen:
             reasons.append(f"duplicate selected role: {role_id}")
@@ -111,7 +220,9 @@ def _role_records(roles: list[dict[str, Any]] | None, reasons: list[str]) -> lis
         gate = role.get("goal_gate", False)
         if not isinstance(gate, bool):
             reasons.append(f"role {role_id} goal_gate must be boolean")
-        records.append({"role_id": role_id, "goal_gate": gate is True})
+        records.append({"role_id": role_id, "goal_gate": gate is True,
+                         "raw_role_id": original_role_id,
+                         "goal_gate_present": "goal_gate" in role})
     return records
 
 
@@ -119,7 +230,12 @@ def qualify(context: dict[str, Any], roles: list[dict[str, Any]] | None = None) 
     """Qualify an opt-in bounded coding packet and assign its fixed model routes."""
     reasons: list[str] = []
     contract = context.get("local_execution_v1") if isinstance(context, dict) else None
-    if isinstance(context, dict) and "local_execution_v1" not in context:
+    known_packet = (
+        REVIEWED_SUPERVISOR_PACKETS_V1.get(context.get("package_id"))
+        if isinstance(context, dict) and isinstance(context.get("package_id"), str)
+        else None
+    )
+    if isinstance(context, dict) and "local_execution_v1" not in context and known_packet is None:
         return {
             "status": "legacy", "policy_id": None, "policy_version": POLICY_VERSION,
             "reasons": [], "assignments": {},
@@ -127,6 +243,12 @@ def qualify(context: dict[str, Any], roles: list[dict[str, Any]] | None = None) 
         }
     if not isinstance(contract, dict):
         return _blocked(["local_execution_v1 must be an object"], contract)
+
+    reviewed_packet, reviewed_match = _reviewed_supervisor_packet(context)
+    if known_packet is not None and not reviewed_match:
+        return _blocked(["reviewed supervisor packet context does not match its frozen metadata"], contract)
+    if reviewed_packet is not None and not reviewed_match:
+        reasons.append("reviewed supervisor packet context does not match its frozen metadata")
 
     unknown = sorted((str(key) for key in set(contract).difference(CONTRACT_FIELDS)))
     missing = sorted(CONTRACT_FIELDS.difference(contract))
@@ -148,9 +270,30 @@ def qualify(context: dict[str, Any], roles: list[dict[str, Any]] | None = None) 
         role_purposes = {role_id.strip(): purpose for role_id, purpose in raw_purposes.items()}
         if any(purpose not in PURPOSES for purpose in role_purposes.values()):
             reasons.append("role_purposes contains an unknown purpose")
-    records = _role_records(roles, reasons)
+    records = _role_records(roles, reasons, strict_aliases=reviewed_match)
     if roles is None:
-        records = [{"role_id": role_id, "goal_gate": False} for role_id in role_purposes]
+        if reviewed_match:
+            records = [
+                {"role_id": role["role_id"], "goal_gate": role["goal_gate"]}
+                for role in reviewed_packet["roles"]
+            ]
+        else:
+            records = [{"role_id": role_id, "goal_gate": False} for role_id in role_purposes]
+    elif reviewed_match:
+        admitted_roles = {
+            (role["role_id"], role["goal_gate"])
+            for role in reviewed_packet["roles"]
+        }
+        if any(
+            (record["role_id"], record["goal_gate"]) not in admitted_roles
+            or record["raw_role_id"] != record["role_id"]
+            or not record["goal_gate_present"]
+            for record in records
+        ):
+            reasons.append("selected roles must be an exact subset of the reviewed supervisor packet roles")
+        expected_alias_roles = {r["role_id"] for r in reviewed_packet["roles"]}
+        if set(role_purposes) != expected_alias_roles:
+            reasons.append("reviewed supervisor packet must retain all five role purposes")
     if not records:
         reasons.append("at least one selected role is required")
 
@@ -175,8 +318,12 @@ def qualify(context: dict[str, Any], roles: list[dict[str, Any]] | None = None) 
             continue
         if purpose in {"implementation", "validation"}:
             coding_count += 1
-            model, reasoning = "gpt-6-luna", "medium"
-            route_reason = "bounded coding or validation work uses the fixed local unit route"
+            if reviewed_match:
+                model, reasoning = "gpt-6.1-sol", "high"
+                route_reason = "exact reviewed supervisor packet uses its bounded stronger source route"
+            else:
+                model, reasoning = "gpt-6-luna", "medium"
+                route_reason = "bounded coding or validation work uses the fixed local unit route"
         else:
             model, reasoning = "gpt-6.1-sol", "high"
             route_reason = (
@@ -195,13 +342,14 @@ def qualify(context: dict[str, Any], roles: list[dict[str, Any]] | None = None) 
     flags = _strings(contract.get("complexity_flags"), "complexity_flags", reasons)
     paths = _strings(scope, "write_scope", reasons) if scope is not None else None
     criteria_values = _strings(criteria, "acceptance_criteria", reasons) if criteria is not None else None
-    if coding_count and scope is None:
+    coding_validation_needed = coding_count > 0 or reviewed_match
+    if coding_validation_needed and scope is None:
         reasons.append("write_scope must explicitly name repository-relative files")
-    if coding_count and criteria is None:
+    if coding_validation_needed and criteria is None:
         reasons.append("acceptance_criteria must be explicit")
     if flags is not None and any(flag not in COMPLEXITY_FLAGS for flag in flags):
         reasons.append("complexity_flags contains an unknown flag")
-    if coding_count:
+    if coding_validation_needed:
         if paths is not None:
             invalid_paths = [path for path in paths if not _file_path(path)]
             if invalid_paths:
@@ -218,6 +366,9 @@ def qualify(context: dict[str, Any], roles: list[dict[str, Any]] | None = None) 
             if len(criteria_values) < 1:
                 reasons.append("coding roles require at least one acceptance criterion")
 
+    # Validate complete reviewed-packet budgets before any caller subset projection.
+    full_packet_coding_count = 2 if reviewed_match else coding_count
+    full_packet_coding = reviewed_match
     counts = {
         "roles": len(records), "coding_or_validation_roles": coding_count,
         "write_scope_files": len(paths) if paths is not None else None,
@@ -230,10 +381,11 @@ def qualify(context: dict[str, Any], roles: list[dict[str, Any]] | None = None) 
         return {"status": "blocked", "policy_id": POLICY_ID if contract.get("policy_id") == POLICY_ID else None, "policy_version": POLICY_VERSION,
                 "reasons": reasons, "assignments": {}, "observed_counts": counts}
 
-    oversized = coding_count > 0 and bool(paths is not None and len(paths) > 4)
-    oversized = oversized or coding_count > 0 and bool(criteria_values is not None and len(criteria_values) > 3)
-    oversized = oversized or coding_count > 0 and bool(interfaces is not None and len(interfaces) > 1)
-    needs_decomposition = coding_count > 0 and bool(questions or flags)
+    budget_coding = full_packet_coding or coding_count > 0
+    oversized = budget_coding and bool(paths is not None and len(paths) > 4)
+    oversized = oversized or budget_coding and bool(criteria_values is not None and len(criteria_values) > 3)
+    oversized = oversized or budget_coding and bool(interfaces is not None and len(interfaces) > 1)
+    needs_decomposition = (coding_count > 0 or full_packet_coding) and bool(questions or (flags and not reviewed_match))
     if oversized:
         status = "split_required"
         reasons.append("bounded scope exceeds the local unit policy")
@@ -247,9 +399,29 @@ def qualify(context: dict[str, Any], roles: list[dict[str, Any]] | None = None) 
     permitted = assignments if status == "qualified" else {
         role_id: route for role_id, route in assignments.items() if route["purpose"] == "decomposition"
     } if status == "decomposition_required" else {}
-    return {"status": status, "policy_id": POLICY_ID, "policy_version": POLICY_VERSION,
-            "reasons": reasons, "assignments": permitted,
-            "observed_counts": counts}
+    result = {"status": status, "policy_id": POLICY_ID, "policy_version": POLICY_VERSION,
+              "reasons": reasons, "assignments": permitted,
+              "observed_counts": counts}
+    if status == "qualified" and reviewed_match:
+        result["reviewed_supervisor_admission"] = {
+            "package_id": context["package_id"],
+            "context_sha256": reviewed_packet["context_sha256"],
+            "package_hash": reviewed_packet["package_hash"],
+            "foundation_source_commit": reviewed_packet["foundation_source_commit"],
+            "review_evidence": [dict(evidence) for evidence in reviewed_packet["review_evidence"]],
+            "routing_revision": _SUPERVISOR_ROUTING_REVISION,
+            "routing_amendment_sha256": _SUPERVISOR_AMENDMENT_SHA256,
+            "selected_route": "gpt-6.1-sol/high for implementation and validation",
+            "full_packet_counts": {
+                "roles": 5, "coding_or_validation_roles": full_packet_coding_count,
+                "write_scope_files": len(paths) if paths is not None else None,
+                "acceptance_criteria": len(criteria_values) if criteria_values is not None else None,
+                "changed_interfaces": len(interfaces) if interfaces is not None else None,
+                "unresolved_questions": len(questions) if questions is not None else None,
+                "complexity_flags": len(flags) if flags is not None else None,
+            },
+        }
+    return result
 
 
 def _blocked(reasons: list[str], contract: Any) -> dict[str, Any]:
