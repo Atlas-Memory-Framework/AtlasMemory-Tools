@@ -586,6 +586,972 @@ class ReceiptDecodeTests(unittest.TestCase):
 
 
 
+def recovery_protocol_history(*, settle=False, no_launch=False, baseline=None, completed=None):
+    """Pure receipt fixture: no files, providers, workers or role runners."""
+    completed = completed if completed is not None else ["implementation"]
+    complete = set(completed) == {role["role_id"] for role in RESULT_ROLES}
+    result, expected = result_assessment_fixture(completed, completed, baseline=baseline,
+        goal_verdict="pass" if complete else "missing", status="done" if complete else "ready")
+    sid = expected["source_id"]
+    operation = {"operation_id": expected["operation_id"], "source_type": "atlas_work_item", "source_id": sid,
+        "title": "synthetic", "state": "ready", "ready": True, "blockers": [], "labels": [],
+        "target_repo": "", "execution_repo": "/work/repo", "base_branch": "", "write_scope": ["file.txt"],
+        "metadata": {}, "work_item_context": {}}
+    immutable = orchestrator._cycle_guard_immutable(operation, [])
+    static = {key: value for key, value in expected.items() if key not in {"run_id", "completed_roles_before"}}
+    snapshot = {"input_digests": {"/work/template.json": "a" * 64}, "template_candidates": ["/work/template.json"],
+        "runtime_head": "b" * 40, "execution_heads": {"/work/repo": "c" * 40}, "entry_changes": {"/work/repo": []},
+        "immutable_inputs": {sid: immutable}, "expected_static": {sid: static}}
+    state = {"source_snapshot": snapshot, "progress_by_item": {sid: {"run_id": expected["run_id"], "completed_roles": sorted(baseline or [])}},
+        "done_ids": [], "cancellation": {"cancelled": False, "cancel_reason": None}, "jobs_identity": {"device": 1, "inode": 2},
+        "disposition": {"action": "continue", "reason": None, "outcome": None}, "settlement": None}
+    first = receipt_event()
+    first.update(schema_version=2, controller_epoch="d" * 32,
+        origin={"boot_id": "12345678-1234-1234-1234-123456789abc", "entry_monotonic": 100.0, "pins_path": "/work/pins.json"},
+        recovery_state=None, revalidated_prefix_sha256=None, old_tail_acknowledgment=None,
+        admitted_fingerprints={sid: orchestrator.atlas_work_items.content_hash(immutable)})
+    first["limits"].update(max_roles=10, role_max=5)
+    events = [first]
+    recovery_protocol_append(events, "recovery_ready", recovery_state=state)
+    if not settle:
+        return events
+    recovery_protocol_append(events, "step_reserved", counters=events[-1]["counters"] | {"steps": 1})
+    recovery_protocol_append(events, "step_started")
+    effects = orchestrator._CycleJournal._empty_effects()
+    effects["claim"] = {"attempted": False, "ack": "pending"}
+    recovery_protocol_append(events, "claim_intent", counters=events[-1]["counters"] | {"claims_reserved": 1},
+                             operation_id=expected["operation_id"], source_id=sid, effects=effects)
+    claim = {"claimed_by": "synthetic", "claimed_at": "2026-10-16T00:00:00Z", "pid": 123, "operation": operation}
+    effects = copy.deepcopy(effects)
+    effects["claim"] = {"attempted": True, "ack": "acknowledged"}
+    recovery_protocol_append(events, "claimed", claim_key=orchestrator.atlas_work_items.content_hash(claim), effects=effects)
+    if no_launch:
+        result = {"status": "blocked", "returncode": 125, "summary": "Bounded supervisor did not launch this held claim.",
+                  "evidence": {"supervisor_no_launch": True}}
+        assessment = {"decision": "stop", "reason": None, "new_completed_roles": []}
+    else:
+        effects = copy.deepcopy(effects)
+        effects["launch"] = {"attempted": False, "ack": "pending"}
+        recovery_protocol_append(events, "launch_intent", counters=events[-1]["counters"] | {"roles_reserved": 5}, effects=effects)
+        effects = copy.deepcopy(effects)
+        effects["launch"] = {"attempted": True, "ack": "acknowledged"}
+        recovery_protocol_append(events, "worker_returned", effects=effects, invocation_id="invoke-1",
+                                 result_sha256=orchestrator.atlas_work_items.content_hash(result))
+        assessment = orchestrator._bounded_result_assessment(result, expected)
+    effects = copy.deepcopy(effects)
+    effects["result"] = {"attempted": False, "ack": "pending"}
+    recovery_protocol_append(events, "result_intent", effects=effects, result_sha256=orchestrator.atlas_work_items.content_hash(result))
+    effects = copy.deepcopy(effects)
+    effects["result"] = {"attempted": True, "ack": "acknowledged"}
+    recovery_protocol_append(events, "result_acknowledged", effects=effects)
+    state = copy.deepcopy(state)
+    state["settlement"] = {"result": result, "claim": claim, "trusted_expectation": expected, "assessment": assessment}
+    if no_launch:
+        state["disposition"] = {"action": "halt", "reason": "blocked", "outcome": "blocked"}
+    else:
+        state["progress_by_item"][sid] = {"run_id": result["evidence"]["team_run"]["run_id"], "completed_roles": sorted(completed)}
+        action = "done" if assessment["decision"] == "done_candidate" else "continue"
+        state["disposition"] = {"action": action, "reason": None, "outcome": None}
+        if action == "done":
+            state["done_ids"] = [sid]
+    recovery_protocol_append(events, "claim_settled", counters=events[-1]["counters"] | {"observed_completed_roles": len(assessment["new_completed_roles"])},
+                             stored_result_sha256=events[-1]["result_sha256"], recovery_state=state)
+    return events
+
+
+def recovery_protocol_append(events, name, **patch):
+    event = copy.deepcopy(events[-1])
+    event.update(seq=len(events), prior_event_acknowledged=len(events) - 1, event=name,
+                 elapsed_seconds=len(events) / 10, recovery_state=None,
+                 revalidated_prefix_sha256=None, old_tail_acknowledgment=None)
+    event.update(patch)
+    events.append(event)
+    return event
+
+
+class RecoveryProtocolTests(unittest.TestCase):
+    decode = staticmethod(orchestrator._decode_cycle_receipt_v2)
+
+    def raw(self, events):
+        return b"".join(orchestrator._CycleJournal._line(event) for event in events)
+
+    def candidate(self, events, **kwargs):
+        return orchestrator._validate_recovery_candidate(self.raw(events),
+            boot_id=kwargs.get("boot_id", events[0]["origin"]["boot_id"]), monotonic=kwargs.get("monotonic", 102.0))
+
+    def readmit(self, events, epoch="e" * 32):
+        prefix = self.raw(events)
+        return recovery_protocol_append(events, "recovery_admitted", controller_epoch=epoch,
+            prior_event_acknowledged=None, old_tail_acknowledgment="unknown",
+            revalidated_prefix_sha256=hashlib.sha256(prefix).hexdigest(), recovery_state=copy.deepcopy(events[-1]["recovery_state"]))
+
+    def test_recovery_protocol_ready_settlement_and_readmission_are_only_candidates(self):
+        for settle in (False, True):
+            events = recovery_protocol_history(settle=settle)
+            before = copy.deepcopy(events)
+            decoded = self.decode(self.raw(events))
+            self.assertEqual(decoded, events)
+            candidate = self.candidate(events)
+            self.assertEqual(candidate["status"], "continuation_candidate")
+            self.assertEqual(candidate["old_tail_acknowledgment"], "unknown")
+            self.assertEqual(candidate["prefix_sha256"], hashlib.sha256(self.raw(events)).hexdigest())
+            self.assertEqual(events, before)
+            candidate["recovery_state"]["done_ids"].append("mutated")
+            self.assertEqual(events, before)
+            self.readmit(events)
+            self.assertEqual(self.candidate(events)["status"], "continuation_candidate")
+            self.assertEqual(events[-1]["counters"], before[-1]["counters"])
+
+    def test_recovery_protocol_does_not_charge_completed_baseline_roles(self):
+        events = recovery_protocol_history(settle=True, baseline=["implementation"], completed=["implementation", "test-runner"])
+        self.assertEqual(self.candidate(events)["counters"]["observed_completed_roles"], 1)
+        self.assertEqual(events[-1]["recovery_state"]["progress_by_item"]["work/123"]["completed_roles"], ["implementation", "test-runner"])
+
+    def test_recovery_protocol_done_and_halt_settlements(self):
+        done = recovery_protocol_history(settle=True, completed=[role["role_id"] for role in RESULT_ROLES])
+        self.assertEqual(self.candidate(done)["status"], "continuation_candidate")
+        no_launch = recovery_protocol_history(settle=True, no_launch=True)
+        self.assertEqual(self.candidate(no_launch)["status"], "report_only")
+        self.assertEqual(self.candidate(no_launch)["counters"]["observed_completed_roles"], 0)
+        with self.assertRaises(ValueError):
+            self.readmit(no_launch)
+            self.decode(self.raw(no_launch))
+
+    def test_recovery_protocol_terminal_and_closed_are_report_only(self):
+        for settle in (False, True):
+            events = recovery_protocol_history(settle=settle)
+            capsule = copy.deepcopy(events[-1]["recovery_state"])
+            capsule["disposition"] = {"action": "halt", "reason": "budget_stop", "outcome": "budget_stop"}
+            recovery_protocol_append(events, "terminal", controller_reason="budget_stop", terminal_outcome="budget_stop", recovery_state=capsule)
+            self.assertEqual(self.candidate(events)["status"], "report_only")
+            terminal = copy.deepcopy(events[-1])
+            recovery_protocol_append(events, "closed", elapsed_seconds=terminal["elapsed_seconds"], recovery_state=capsule)
+            self.assertEqual(self.candidate(events)["status"], "report_only")
+            with self.assertRaises(ValueError):
+                self.readmit(events)
+                self.decode(self.raw(events))
+
+    def test_recovery_protocol_closed_preserves_entire_terminal_capsule(self):
+        complete = sorted(role["role_id"] for role in RESULT_ROLES)
+        events = recovery_protocol_history(baseline=complete)
+        capsule = copy.deepcopy(events[-1]["recovery_state"])
+        capsule["disposition"] = {"action": "halt", "reason": "completed", "outcome": "completed"}
+        capsule["done_ids"] = ["work/123"]
+        terminal = recovery_protocol_append(events, "terminal", controller_reason="completed", terminal_outcome="completed", recovery_state=capsule)
+        recovery_protocol_append(events, "closed", elapsed_seconds=terminal["elapsed_seconds"], recovery_state=copy.deepcopy(capsule))
+        self.assertEqual(self.candidate(events)["status"], "report_only")
+        for mutate in (lambda state: state["cancellation"].update(cancelled=True, cancel_reason="stop"),
+                       lambda state: state["done_ids"].append("work/123")):
+            changed = copy.deepcopy(events)
+            mutate(changed[-1]["recovery_state"])
+            with self.subTest(mutation=mutate), self.assertRaisesRegex(ValueError, "closed must preserve terminal recovery capsule"):
+                self.candidate(changed)
+
+    def test_recovery_protocol_every_exact_unsafe_or_unsupported_tail_refuses(self):
+        events = recovery_protocol_history(settle=True)
+        unsupported = {"opened", "step_reserved", "step_started"}
+        unsafe = {"claim_intent", "claimed", "launch_intent", "worker_returned", "result_intent", "result_acknowledged"}
+        for index, event in enumerate(events):
+            if event["event"] not in unsupported | unsafe:
+                continue
+            with self.subTest(frontier=event["event"]):
+                candidate = self.candidate(events[:index + 1])
+                self.assertEqual(candidate["status"], "reconciliation_required")
+                self.assertEqual(candidate["reason"], "unsupported_frontier" if event["event"] in unsupported else "unsafe_frontier")
+                self.assertEqual(candidate["seq"], index)
+                self.assertIsNone(candidate["recovery_state"])
+        no_claim = recovery_protocol_history(settle=True)[:5]
+        effect = copy.deepcopy(no_claim[-1]["effects"])
+        effect["claim"] = {"attempted": True, "ack": "acknowledged"}
+        recovery_protocol_append(no_claim, "claim_not_acquired", effects=effect)
+        self.assertEqual(self.candidate(no_claim)["reason"], "unsupported_frontier")
+        unresolved = recovery_protocol_history(settle=True)[:5]
+        capsule = copy.deepcopy(unresolved[1]["recovery_state"])
+        capsule["disposition"] = {"action": "halt", "reason": "claim_unknown", "outcome": "blocked"}
+        effect = copy.deepcopy(unresolved[-1]["effects"])
+        effect["claim"] = {"attempted": True, "ack": "unknown"}
+        recovery_protocol_append(unresolved, "terminal", effects=effect, controller_reason="claim_unknown", terminal_outcome="blocked", unresolved=True, recovery_state=capsule)
+        self.assertEqual(self.candidate(unresolved)["status"], "reconciliation_required")
+
+    def test_recovery_protocol_entire_tail_is_required_without_fallback(self):
+        events = recovery_protocol_history()
+        valid = self.raw(events)
+        for raw in (b"", valid[:-1], valid + b"{", valid + b"\n", valid + b" \n", valid + b"\xff\n", valid.replace(b"\n", b"\r\n"),
+                    valid + b'{"unknown":true}\n', valid + self.raw([receipt_event()])):
+            with self.subTest(raw=raw[-30:]), self.assertRaises(ValueError):
+                self.decode(raw)
+        newer = recovery_protocol_append(events, "step_reserved", counters=events[-1]["counters"] | {"steps": 1})
+        self.assertEqual(self.candidate(events)["frontier"], newer["event"])
+        self.assertEqual(self.candidate(events)["status"], "reconciliation_required")
+
+    def test_recovery_protocol_strict_canonical_json_and_duplicate_nested_keys(self):
+        valid = self.raw(recovery_protocol_history())
+        for raw in (valid.replace(b'"schema_version":2', b'"schema_version":2,"schema_version":2', 1),
+                    valid.replace(b'"device":1', b'"device":1,"device":1'),
+                    valid.replace(b'"entry_monotonic":100.0', b'"entry_monotonic":NaN'),
+                    valid.replace(b'"entry_monotonic":100.0', b'"entry_monotonic":Infinity'),
+                    valid.replace(b'"entry_monotonic":100.0', b'"entry_monotonic":1e999'),
+                    valid.replace(b'"seq":0', b'"seq": 0', 1), valid.replace(b'"seq":0', b'"seq":0.0', 1),
+                    json.dumps(recovery_protocol_history()[0]).encode() + b"\n"):
+            with self.subTest(raw=raw[:60]), self.assertRaises(ValueError): self.decode(raw)
+        with self.assertRaises(ValueError): self.decode(valid.decode())
+
+    def test_recovery_protocol_exact_domains_and_immutable_origin(self):
+        mutations = [lambda e: e[0].update(extra=True), lambda e: e[0].pop("old_tail_acknowledgment"),
+            lambda e: e[0].update(schema_version=True), lambda e: e[0].update(event="unknown"),
+            lambda e: e[0].update(controller_epoch="D" * 32), lambda e: e[0]["origin"].update(boot_id="host"),
+            lambda e: e[0]["origin"].update(entry_monotonic=True), lambda e: e[0]["origin"].update(extra=1),
+            lambda e: e[0]["origin"].update(pins_path="/work/../pins.json"),
+            lambda e: e[1]["origin"].update(pins_path="/work/equal-byte-copy.json"),
+            lambda e: e[1]["origin"].update(entry_monotonic=99), lambda e: e[1]["origin"].update(boot_id="0" * 8 + "-1234-1234-1234-123456789abc"),
+            lambda e: e[1].update(seq=3), lambda e: e[1].update(prior_event_acknowledged=True),
+            lambda e: e[1]["limits"].update(max_steps=4), lambda e: e[1].update(pins_sha256="f" * 64),
+            lambda e: e[1].update(queue_path="/work/other.json", queue_key=hashlib.sha256(b"/work/other.json").hexdigest()),
+            lambda e: e[1]["counters"].update(steps=1), lambda e: e[1].update(revalidated_prefix_sha256="f" * 64)]
+        for mutate in mutations:
+            events = recovery_protocol_history()
+            mutate(events)
+            with self.subTest(mutation=mutate), self.assertRaises(ValueError): self.decode(self.raw(events))
+
+    def test_recovery_protocol_epoch_admission_requires_exact_raw_prefix_and_unknown_ack(self):
+        mutations = [lambda e: e[-1].update(controller_epoch=e[0]["controller_epoch"]),
+            lambda e: e[-1].update(prior_event_acknowledged=e[-2]["seq"]),
+            lambda e: e[-1].update(old_tail_acknowledgment="acknowledged"),
+            lambda e: e[-1].update(revalidated_prefix_sha256="0" * 64),
+            lambda e: e[-1]["recovery_state"]["jobs_identity"].update(inode=3),
+            lambda e: e[-1]["counters"].update(steps=1),
+            lambda e: e[-1].update(elapsed_seconds=0), lambda e: e[-1].update(elapsed_seconds=30),
+            lambda e: e[-1]["origin"].update(pins_path="/work/copy.json")]
+        for mutate in mutations:
+            events = recovery_protocol_history()
+            self.readmit(events)
+            mutate(events)
+            with self.subTest(mutation=mutate), self.assertRaises(ValueError): self.decode(self.raw(events))
+        events = recovery_protocol_history()
+        self.readmit(events)
+        self.readmit(events, "f" * 32)
+        self.assertEqual(self.candidate(events)["controller_epoch"], "f" * 32)
+        self.readmit(events, "e" * 32)
+        with self.assertRaises(ValueError): self.decode(self.raw(events))
+        events = recovery_protocol_history()
+        events[-1]["controller_epoch"] = "f" * 32
+        with self.assertRaises(ValueError): self.decode(self.raw(events))
+
+    def test_recovery_protocol_capsule_exact_shapes_types_and_domains(self):
+        mutations = [lambda s: s.pop("settlement"), lambda s: s.update(extra=1), lambda s: s.update(jobs_identity=None),
+            lambda s: s["jobs_identity"].update(inode=True), lambda s: s["jobs_identity"].update(extra=1),
+            lambda s: s.update(done_ids=["work/123"]), lambda s: s["cancellation"].update(cancelled=1),
+            lambda s: s["cancellation"].update(cancelled=True, cancel_reason="signal"),
+            lambda s: s["progress_by_item"]["work/123"].update(completed_roles=["unknown"]),
+            lambda s: s["progress_by_item"]["work/123"].update(completed_roles=["implementation", "implementation"]),
+            lambda s: s["progress_by_item"]["work/123"].update(run_id=None, completed_roles=["implementation"]),
+            lambda s: s["source_snapshot"].update(extra=1), lambda s: s["source_snapshot"].update(runtime_head="x" * 40),
+            lambda s: s["source_snapshot"]["input_digests"].update({"relative": "a" * 64}),
+            lambda s: s["source_snapshot"].update(template_candidates=["/work/missing.json"]),
+            lambda s: s["source_snapshot"]["entry_changes"].update({"/work/other": []}),
+            lambda s: s["source_snapshot"]["immutable_inputs"]["work/123"].update(title="changed"),
+            lambda s: s["source_snapshot"]["expected_static"]["work/123"].update(extra=1),
+            lambda s: s["disposition"].update(action="retry"), lambda s: s["disposition"].update(outcome="completed"),
+            lambda s: s.update(settlement={})]
+        for mutate in mutations:
+            events = recovery_protocol_history()
+            mutate(events[-1]["recovery_state"])
+            with self.subTest(mutation=mutate), self.assertRaises(ValueError): self.decode(self.raw(events))
+
+    def test_recovery_protocol_settlement_binds_assessment_digests_identity_and_progress(self):
+        mutations = [lambda e, s: s["settlement"].update(extra=1), lambda e, s: s["settlement"]["assessment"].update(new_completed_roles=[]),
+            lambda e, s: s["settlement"]["trusted_expectation"].update(run_id="repinned"),
+            lambda e, s: s["settlement"]["claim"].update(pid=True),
+            lambda e, s: s["settlement"]["claim"]["operation"].update(source_id="other"),
+            lambda e, s: s["settlement"]["result"].update(summary="changed"),
+            lambda e, s: s["progress_by_item"]["work/123"].update(run_id="different"),
+            lambda e, s: s["progress_by_item"]["work/123"].update(completed_roles=[]),
+            lambda e, s: e[-1].update(invocation_id="different"), lambda e, s: e[-1]["counters"].update(observed_completed_roles=0),
+            lambda e, s: s["disposition"].update(action="done"), lambda e, s: s.update(done_ids=["work/123"])]
+        for mutate in mutations:
+            events = recovery_protocol_history(settle=True)
+            mutate(events, events[-1]["recovery_state"])
+            with self.subTest(mutation=mutate), self.assertRaises(ValueError): self.decode(self.raw(events))
+        for flag in ("invocation_completed", "termination_proved"):
+            events = recovery_protocol_history(settle=True)
+            result = events[-1]["recovery_state"]["settlement"]["result"]
+            result["evidence"][flag] = False
+            digest = orchestrator.atlas_work_items.content_hash(result)
+            for event in events:
+                if event["result_sha256"] is not None: event["result_sha256"] = digest
+                if event["stored_result_sha256"] is not None: event["stored_result_sha256"] = digest
+            with self.assertRaises(ValueError): self.decode(self.raw(events))
+
+    def test_recovery_protocol_multiple_settlements_preserve_full_progress_lineage(self):
+        first = recovery_protocol_history(settle=True)
+        second = recovery_protocol_history(settle=True, baseline=["implementation"], completed=["implementation", "test-runner"])
+        events = copy.deepcopy(first)
+        for row in second[2:]:
+            patch = copy.deepcopy(row)
+            for key in ("seq", "prior_event_acknowledged", "event", "elapsed_seconds"):
+                patch.pop(key)
+            patch["counters"] = {key: value + first[-1]["counters"][key] for key, value in row["counters"].items()}
+            if row["event"] == "step_reserved":
+                patch.update({key: copy.deepcopy(events[-1][key]) for key in (*orchestrator._CycleJournal._IDENTITY, "effects")})
+            recovery_protocol_append(events, row["event"], **patch)
+        self.assertEqual(self.candidate(events)["counters"]["observed_completed_roles"], 2)
+        self.assertEqual(self.candidate(events)["counters"]["roles_reserved"], 10)
+        before = copy.deepcopy(events)
+        for mutate in (lambda state: state["source_snapshot"].update(runtime_head="e" * 40),
+                       lambda state: state["jobs_identity"].update(inode=3),
+                       lambda state: state["progress_by_item"]["work/123"].update(run_id="changed"),
+                       lambda state: state["progress_by_item"]["work/123"].update(completed_roles=[])):
+            bad = copy.deepcopy(before)
+            mutate(bad[-1]["recovery_state"])
+            with self.assertRaises(ValueError): self.decode(self.raw(bad))
+
+    def test_recovery_protocol_fresh_epoch_continues_with_ordinary_acknowledgments(self):
+        events = recovery_protocol_history(settle=True)
+        self.readmit(events)
+        recovery_protocol_append(events, "step_reserved", counters=events[-1]["counters"] | {"steps": 2})
+        recovery_protocol_append(events, "step_started", **dict.fromkeys(orchestrator._CycleJournal._IDENTITY), effects=orchestrator._CycleJournal._empty_effects())
+        self.assertEqual(self.decode(self.raw(events)), events)
+        self.assertEqual(events[-1]["controller_epoch"], "e" * 32)
+        self.assertEqual(events[-1]["prior_event_acknowledged"], events[-2]["seq"])
+        self.assertIsNone(events[-1]["old_tail_acknowledgment"])
+        self.assertIsNone(events[-1]["revalidated_prefix_sha256"])
+        events[-1]["prior_event_acknowledged"] = None
+        with self.assertRaises(ValueError): self.decode(self.raw(events))
+
+    def test_recovery_protocol_counter_and_transition_integrity(self):
+        for mutate in (lambda e: e[2]["counters"].update(steps=0),
+                       lambda e: e[3]["counters"].update(steps=2),
+                       lambda e: e[2].update(prior_event_acknowledged=True),
+                       lambda e: e[4].update(source_id="not-admitted"),
+                       lambda e: e[4].update(operation_id="not-admitted"),
+                       lambda e: e[4]["counters"].update(claims_reserved=2),
+                       lambda e: e[6]["counters"].update(roles_reserved=4),
+                       lambda e: e[-1]["counters"].update(observed_completed_roles=6),
+                       lambda e: e[3].update(event="claim_intent"),
+                       lambda e: e[-1].update(recovery_state=None)):
+            events = recovery_protocol_history(settle=True)
+            mutate(events)
+            with self.subTest(mutation=mutate), self.assertRaises(ValueError): self.decode(self.raw(events))
+        events = recovery_protocol_history(settle=True)
+        last = copy.deepcopy(events[-1])
+        reserved = recovery_protocol_append(events, "step_reserved", counters=last["counters"] | {"steps": 2})
+        self.assertEqual(self.candidate(events)["status"], "reconciliation_required")
+        self.assertEqual(reserved["invocation_id"], last["invocation_id"])
+        recovery_protocol_append(events, "step_started", **dict.fromkeys(orchestrator._CycleJournal._IDENTITY), effects=orchestrator._CycleJournal._empty_effects())
+        self.assertEqual(self.candidate(events)["counters"]["steps"], 2)
+
+    def test_recovery_protocol_cancellation_cannot_be_cleared_or_reopened(self):
+        events = recovery_protocol_history(settle=True)
+        state = events[-1]["recovery_state"]
+        state["cancellation"] = {"cancelled": True, "cancel_reason": "stop"}
+        state["disposition"] = {"action": "halt", "reason": "stop", "outcome": "cancelled"}
+        self.assertEqual(self.candidate(events)["reason"], "halt")
+        recovery_protocol_append(events, "step_reserved", counters=events[-1]["counters"] | {"steps": 2})
+        with self.assertRaises(ValueError): self.decode(self.raw(events))
+        events.pop()
+        state = copy.deepcopy(events[-1]["recovery_state"])
+        state["cancellation"] = {"cancelled": False, "cancel_reason": None}
+        recovery_protocol_append(events, "terminal", controller_reason="stop", terminal_outcome="cancelled", recovery_state=state)
+        with self.assertRaises(ValueError): self.decode(self.raw(events))
+
+    def test_recovery_protocol_deadline_charges_downtime_and_never_refunds(self):
+        events = recovery_protocol_history(settle=True)
+        original = self.candidate(events)
+        later = self.candidate(events, monotonic=129.9)
+        self.assertAlmostEqual(later["elapsed_seconds"], 29.9)
+        self.assertEqual(later["counters"], original["counters"])
+        for monotonic in (130, 140):
+            candidate = self.candidate(events, monotonic=monotonic)
+            self.assertEqual((candidate["status"], candidate["reason"]), ("report_only", "deadline"))
+            self.assertEqual(candidate["limits"], original["limits"])
+
+    def test_recovery_protocol_boot_backward_and_nonfinite_clocks_refuse(self):
+        events = recovery_protocol_history(settle=True)
+        for value in (True, -1, 99, 100.1, float("nan"), float("inf"), -float("inf"), "102", 10**10000):
+            with self.subTest(value=str(value)[:30] if type(value) is not int else type(value)), self.assertRaises(ValueError):
+                self.candidate(events, monotonic=value)
+        with self.assertRaises(ValueError): self.candidate(events, boot_id="87654321-1234-1234-1234-123456789abc")
+        origin = events[0]["origin"]
+        self.assertEqual(orchestrator._same_boot_recovery_elapsed(origin, origin["boot_id"], 101, 1), 1)
+        for bad in (True, -1, float("nan"), float("inf")):
+            with self.assertRaises(ValueError): orchestrator._same_boot_recovery_elapsed(origin, origin["boot_id"], 102, bad)
+
+    def test_recovery_protocol_v1_decoder_remains_strict_and_separate(self):
+        with self.assertRaises(ValueError): orchestrator._decode_cycle_receipt(self.raw(recovery_protocol_history()))
+        with self.assertRaises(ValueError): self.decode(self.raw([receipt_event()]))
+        self.assertEqual(orchestrator._decode_cycle_receipt(self.raw([receipt_event()])), [receipt_event()])
+
+
+class RecoveryJournalTests(unittest.TestCase):
+    Journal = orchestrator._RecoverableCycleJournal
+
+    def fixture(self, *, settle=False, existing=True, frontier=None):
+        import tempfile
+        temporary = tempfile.TemporaryDirectory(prefix="atlas-recovery-journal-")
+        self.addCleanup(temporary.cleanup)
+        directory = Path(temporary.name)
+        queue = directory / "queue.json"
+        queue.write_text('{"work_items":[]}')
+        events = recovery_protocol_history(settle=settle)
+        if frontier is not None:
+            events = events[:next(i for i, row in enumerate(events) if row["event"] == frontier) + 1]
+        for row in events:
+            row.update(queue_path=str(queue), queue_key=hashlib.sha256(str(queue).encode()).hexdigest())
+            row["origin"]["pins_path"] = str(directory / "pins.json")
+        state = directory / ".atlas-supervisor" / events[0]["queue_key"]
+        pins = pins_fixture()
+        pins.update(queue_path=str(queue), admitted_item_ids=["work/123"], item_closure=[{
+            "item_id": "work/123", "operation_id": "op-456", "execution_checkout": "/work/repo", "depends_on": [],
+            "immutable_sha256": events[0]["admitted_fingerprints"]["work/123"]}])
+        if existing:
+            state.mkdir(parents=True)
+            jobs = state / (events[0]["cycle_id"] + ".jobs")
+            jobs.mkdir()
+            identity = {"device": jobs.stat().st_dev, "inode": jobs.stat().st_ino}
+            for row in events:
+                if row["recovery_state"] is not None:
+                    row["recovery_state"]["jobs_identity"] = copy.deepcopy(identity)
+            (state / "controller.lock").touch()
+            (state / (events[0]["cycle_id"] + ".jsonl")).write_bytes(self.raw(events))
+        return directory, queue, state, events, pins
+
+    def raw(self, events):
+        return b"".join(orchestrator._CycleJournal._line(event) for event in events)
+
+    def patch(self, event):
+        return {key: copy.deepcopy(event[key]) for key in self.Journal._PATCH}
+
+    def acquire(self, queue, events):
+        owner = self.Journal.acquire_for_recovery(str(queue), events[0]["cycle_id"])
+        self.addCleanup(owner.release)
+        return owner
+
+    def adopt(self, owner, pins, *, epoch="e" * 32, closures=None):
+        snapshot = owner.snapshot()
+        journal = self.Journal.from_recovery_candidate(owner, pins, snapshot["tail"]["pins_sha256"], snapshot["tail"]["limits"],
+            controller_epoch=epoch, acknowledged_closures={} if closures is None else closures)
+        self.addCleanup(journal.release)
+        return journal
+
+    def admission(self, journal):
+        evidence = journal.recovery_evidence()
+        patch = self.patch(evidence["tail"])
+        patch.update(event="recovery_admitted", elapsed_seconds=2.0)
+        return patch, evidence["prefix_sha256"]
+
+    def fresh(self):
+        directory, queue, state, events, pins = self.fixture(existing=False)
+        first = events[0]
+        journal = self.Journal(str(queue), pins, first["pins_sha256"], first["limits"], cycle_id=first["cycle_id"],
+            acknowledged_closures={}, controller_epoch=first["controller_epoch"], origin=first["origin"])
+        self.addCleanup(journal.release)
+        journal.acquire_and_open(self.patch(first))
+        ready = self.patch(events[1])
+        ready["recovery_state"]["jobs_identity"] = None
+        return directory, queue, state, events, pins, journal, ready
+
+    def test_recovery_journal_fresh_root_ready_has_exact_synced_identity_and_reservation(self):
+        import os
+        from unittest.mock import patch
+        _, _, state, events, _, journal, ready = self.fresh()
+        jobs = state / (events[0]["cycle_id"] + ".jobs")
+        self.assertFalse(jobs.exists())
+        real_sync, seen = os.fsync, []
+        def sync(fd):
+            seen.append(os.readlink("/proc/self/fd/" + str(fd)))
+            return real_sync(fd)
+        with patch.object(os, "fsync", side_effect=sync): identity = journal.initialize_jobs_and_ready(ready)
+        self.assertEqual(identity, (jobs.stat().st_dev, jobs.stat().st_ino))
+        self.assertEqual(seen, [str(jobs), str(state), str(state / (events[0]["cycle_id"] + ".jsonl"))])
+        self.assertIsNone(ready["recovery_state"]["jobs_identity"])
+        saved = journal.recovery_evidence()
+        self.assertIsNone(saved["local_recovery_ack"])
+        reserved = self.patch(saved["tail"])
+        reserved.update(event="step_reserved", recovery_state=None, counters=reserved["counters"] | {"steps": 1})
+        journal.append(reserved)
+        started = copy.deepcopy(reserved)
+        started["event"] = "step_started"
+        journal.append(started)
+        decoded = orchestrator._decode_cycle_receipt_v2(journal._raw)
+        self.assertEqual([row["event"] for row in decoded], ["opened", "recovery_ready", "step_reserved", "step_started"])
+        self.assertEqual(decoded[-1]["counters"]["steps"], 1)
+
+    def test_recovery_journal_existing_only_acquisition_and_copied_evidence(self):
+        from unittest.mock import patch
+        _, queue, _, events, _ = self.fixture(settle=True)
+        real_open = orchestrator.os.open
+        def opened(name, flags, *args, **kwargs):
+            self.assertEqual(flags & (orchestrator.os.O_CREAT | orchestrator.os.O_TRUNC), 0)
+            return real_open(name, flags, *args, **kwargs)
+        with patch.object(orchestrator.os, "mkdir", side_effect=AssertionError("recovery creation")), patch.object(orchestrator.os, "open", side_effect=opened):
+            owner = self.acquire(queue, events)
+        snapshot = owner.snapshot()
+        self.assertEqual(snapshot["raw"], self.raw(events))
+        self.assertEqual(snapshot["tail"], events[-1])
+        self.assertEqual(snapshot["old_tail_acknowledgment"], "unknown")
+        self.assertEqual(len([value for value in snapshot["held_identities"] if value["name"].endswith(".jsonl")]), 1)
+        snapshot["tail"]["origin"]["pins_path"] = "changed"
+        snapshot["events"].clear()
+        self.assertEqual(owner.snapshot()["tail"], events[-1])
+        self.assertEqual(len(owner.snapshot()["events"]), len(events))
+
+    def test_recovery_journal_same_fd_transfer_keeps_lock_and_requires_local_admission(self):
+        import fcntl
+        import os
+        _, queue, state, events, pins = self.fixture(settle=True)
+        owner = self.acquire(queue, events)
+        receipt, lock, descriptors = owner._receipt, owner._lock, list(owner._fds)
+        journal = self.adopt(owner, pins)
+        self.assertEqual((journal._receipt, journal._lock, journal._fds), (receipt, lock, descriptors))
+        self.assertTrue(owner._transferred)
+        owner.release()
+        self.assertEqual(os.fstat(receipt).st_ino, (state / (events[0]["cycle_id"] + ".jsonl")).stat().st_ino)
+        contender = os.open(state / "controller.lock", os.O_RDWR)
+        try:
+            with self.assertRaises(BlockingIOError): fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally: os.close(contender)
+        with self.assertRaises(ValueError): self.adopt(owner, pins)
+        before = journal.recovery_evidence()
+        self.assertIsNone(before["local_recovery_ack"])
+        patch, prefix = self.admission(journal)
+        journal.acknowledge_recovery(patch, expected_prefix_sha256=prefix)
+        after = journal.recovery_evidence()
+        self.assertIs(after["owner_token"], before["owner_token"])
+        self.assertIs(after["local_recovery_ack"]["owner_token"], before["owner_token"])
+        self.assertEqual(after["local_recovery_ack"]["revalidated_prefix_sha256"], prefix)
+        self.assertEqual(after["local_recovery_ack"]["acknowledged_prefix_sha256"], after["prefix_sha256"])
+        self.assertEqual(after["tail"]["controller_epoch"], "e" * 32)
+        self.assertIsNone(after["tail"]["prior_event_acknowledged"])
+        self.assertEqual(after["tail"]["old_tail_acknowledgment"], "unknown")
+        after["local_recovery_ack"]["seq"] = -1
+        self.assertGreater(journal.recovery_evidence()["local_recovery_ack"]["seq"], 0)
+        reserved = self.patch(journal._events[-1])
+        reserved.update(event="step_reserved", recovery_state=None, counters=reserved["counters"] | {"steps": 2})
+        journal.append(reserved)
+        self.assertEqual(journal._events[-1]["prior_event_acknowledged"], journal._events[-2]["seq"])
+        self.assertIsNone(journal._events[-1]["old_tail_acknowledgment"])
+
+    def test_recovery_journal_unadmitted_append_close_and_epoch_reuse_refuse_without_bytes(self):
+        for action in ("append", "close", "epoch", "prefix"):
+            with self.subTest(action=action):
+                _, queue, state, events, pins = self.fixture()
+                owner = self.acquire(queue, events)
+                original = self.raw(events)
+                if action == "epoch":
+                    with self.assertRaises(ValueError): self.adopt(owner, pins, epoch=events[-1]["controller_epoch"])
+                else:
+                    journal = self.adopt(owner, pins)
+                    patch, prefix = self.admission(journal)
+                    with self.assertRaises(ValueError):
+                        if action == "append": journal.append(patch | {"event": "step_reserved"})
+                        elif action == "close": journal.close(patch | {"event": "terminal"})
+                        else: journal.acknowledge_recovery(patch, expected_prefix_sha256="0" * 64)
+                    self.assertTrue(journal._poisoned)
+                    self.assertIsNone(journal._local_recovery_ack)
+                self.assertEqual((state / (events[0]["cycle_id"] + ".jsonl")).read_bytes(), original)
+
+    def test_recovery_journal_original_binding_and_move_failure_keep_candidate_owned(self):
+        from unittest.mock import patch
+        for kind in ("pins", "limits", "admission", "wrap"):
+            with self.subTest(kind=kind):
+                _, queue, _, events, pins = self.fixture()
+                owner = self.acquire(queue, events)
+                fd = owner._receipt
+                if kind == "pins":
+                    with self.assertRaises(ValueError): self.Journal.from_recovery_candidate(owner, pins, "f" * 64, events[0]["limits"], controller_epoch="e" * 32, acknowledged_closures={})
+                elif kind == "limits":
+                    with self.assertRaises(ValueError): self.Journal.from_recovery_candidate(owner, pins, events[0]["pins_sha256"], events[0]["limits"] | {"max_steps": 4}, controller_epoch="e" * 32, acknowledged_closures={})
+                elif kind == "admission":
+                    pins["item_closure"][0]["immutable_sha256"] = "f" * 64
+                    with self.assertRaises(ValueError): self.adopt(owner, pins)
+                else:
+                    with patch.object(orchestrator.os, "fdopen", side_effect=OSError("synthetic wrap fault")):
+                        with self.assertRaises(OSError): self.adopt(owner, pins)
+                self.assertFalse(owner._transferred)
+                self.assertEqual(orchestrator.os.fstat(fd).st_ino, owner._regular(fd).st_ino)
+                owner.release()
+                with self.assertRaises(OSError): orchestrator.os.fstat(fd)
+                owner.release()
+
+    def test_recovery_journal_unsafe_unsupported_and_report_only_candidates_never_admit(self):
+        for frontier in ("step_reserved", "step_started", "claim_intent", "claimed", "launch_intent", "worker_returned", "result_intent", "result_acknowledged", "terminal", "closed", "halt"):
+            with self.subTest(frontier=frontier):
+                _, queue, state, events, pins = self.fixture(settle=True, frontier=frontier if frontier not in {"terminal", "closed", "halt"} else None)
+                if frontier in {"terminal", "closed", "halt"}:
+                    capsule = copy.deepcopy(events[-1]["recovery_state"])
+                    capsule["disposition"] = {"action": "halt", "reason": "stop", "outcome": "cancelled"}
+                    capsule["cancellation"] = {"cancelled": True, "cancel_reason": "stop"}
+                    if frontier == "halt": events[-1]["recovery_state"] = capsule
+                    else:
+                        terminal = recovery_protocol_append(events, "terminal", controller_reason="stop", terminal_outcome="cancelled", recovery_state=capsule)
+                        if frontier == "closed": recovery_protocol_append(events, "closed", elapsed_seconds=terminal["elapsed_seconds"], recovery_state=copy.deepcopy(capsule))
+                    (state / (events[0]["cycle_id"] + ".jsonl")).write_bytes(self.raw(events))
+                owner = self.acquire(queue, events)
+                original = owner.snapshot()["raw"]
+                self.assertEqual(owner.snapshot()["tail"]["event"], events[-1]["event"])
+                journal = self.adopt(owner, pins)
+                self.assertEqual(journal.recovery_evidence()["tail"], events[-1])
+                self.assertIsNone(journal.recovery_evidence()["local_recovery_ack"])
+                admission, prefix = self.admission(journal)
+                with self.assertRaises(ValueError): journal.acknowledge_recovery(admission, expected_prefix_sha256=prefix)
+                self.assertTrue(journal._poisoned)
+                self.assertEqual(journal._closures, {})
+                self.assertEqual((state / (events[0]["cycle_id"] + ".jsonl")).read_bytes(), original)
+
+    def test_recovery_journal_missing_old_malformed_and_sibling_history_refuse(self):
+        for kind in ("state", "lock", "receipt", "jobs", "v1", "torn", "unknown", "sibling", "jobs_identity"):
+            with self.subTest(kind=kind):
+                _, queue, state, events, _ = self.fixture(existing=kind != "state")
+                receipt = state / (events[0]["cycle_id"] + ".jsonl")
+                if kind in {"lock", "receipt"}: (state / ("controller.lock" if kind == "lock" else receipt.name)).unlink()
+                elif kind == "jobs": (state / (events[0]["cycle_id"] + ".jobs")).rmdir()
+                elif kind == "v1": receipt.write_bytes(self.raw([receipt_event()]))
+                elif kind == "torn": receipt.write_bytes(receipt.read_bytes()[:-1])
+                elif kind == "unknown": (state / "unknown").write_bytes(b"evidence")
+                elif kind == "sibling": (state / ("f" * 32 + ".jsonl")).write_bytes(b"evidence")
+                elif kind == "jobs_identity":
+                    events[-1]["recovery_state"]["jobs_identity"]["inode"] += 1
+                    receipt.write_bytes(self.raw(events))
+                names = set(state.iterdir()) if state.exists() else set()
+                raw = receipt.read_bytes() if receipt.exists() else None
+                with self.assertRaises((ValueError, OSError)): self.Journal.acquire_for_recovery(str(queue), events[0]["cycle_id"])
+                self.assertEqual(set(state.iterdir()) if state.exists() else set(), names)
+                self.assertEqual(receipt.read_bytes() if receipt.exists() else None, raw)
+
+    def test_recovery_journal_held_link_inode_and_prefix_changes_poison_without_retry(self):
+        import os
+        for kind in ("receipt", "lock", "jobs", "ancestor", "hardlink", "symlink", "append", "same_length"):
+            with self.subTest(kind=kind):
+                directory, queue, state, events, pins = self.fixture()
+                owner = self.acquire(queue, events)
+                journal = self.adopt(owner, pins)
+                receipt = state / (events[0]["cycle_id"] + ".jsonl")
+                if kind in {"append", "same_length"}:
+                    original = receipt.read_bytes()
+                    receipt.write_bytes(original + b"{\n" if kind == "append" else original.replace(b'"elapsed_seconds":0.0', b'"elapsed_seconds":0.1', 1))
+                elif kind == "hardlink": os.link(receipt, directory / "hardlink")
+                elif kind == "ancestor":
+                    parent = state.parent
+                    parent.rename(directory / "old-state")
+                    parent.mkdir()
+                else:
+                    target = receipt if kind in {"receipt", "symlink"} else state / ("controller.lock" if kind == "lock" else events[0]["cycle_id"] + ".jobs")
+                    backup = directory / "backup"
+                    target.rename(backup)
+                    if kind == "symlink": os.symlink(backup, target)
+                    elif kind == "jobs": target.mkdir()
+                    else: target.write_bytes(backup.read_bytes())
+                with self.assertRaises((ValueError, OSError)): journal.recovery_evidence()
+                self.assertTrue(journal._poisoned)
+                with self.assertRaises(ValueError): journal.recovery_evidence()
+
+    def test_recovery_journal_queue_replacement_is_allowed_but_links_refuse(self):
+        import os
+        for kind in ("replace", "hardlink", "symlink"):
+            with self.subTest(kind=kind):
+                directory, queue, _, events, pins = self.fixture()
+                owner = self.acquire(queue, events)
+                journal = self.adopt(owner, pins)
+                replacement = directory / "replacement"
+                replacement.write_text('{"work_items":[]}')
+                if kind == "replace": replacement.replace(queue)
+                elif kind == "hardlink": os.link(queue, directory / "hardlink")
+                else:
+                    queue.unlink()
+                    os.symlink(replacement, queue)
+                if kind == "replace": self.assertIsNone(journal.recovery_evidence()["local_recovery_ack"])
+                else:
+                    with self.assertRaises((ValueError, OSError)): journal.recovery_evidence()
+                    self.assertTrue(journal._poisoned)
+
+    def test_recovery_journal_active_or_uncertain_queue_remains_inspectable_but_never_admits(self):
+        for row in ({"id": "work/123", "status": "running", "claim": {"pid": 123}},
+                    {"id": "work/123", "status": "blocked", "process_uncertainty": {"status": "unresolved"}}):
+            with self.subTest(row=row):
+                _, queue, state, events, pins = self.fixture()
+                queue.write_text(json.dumps({"work_items": [row]}))
+                queue_raw = queue.read_bytes()
+                owner = self.acquire(queue, events)
+                self.assertEqual(owner.snapshot()["raw"], self.raw(events))
+                journal = self.adopt(owner, pins)
+                self.assertIsNone(journal.recovery_evidence()["local_recovery_ack"])
+                admission, prefix = self.admission(journal)
+                with self.assertRaisesRegex(ValueError, "active claim or process uncertainty"):
+                    journal.acknowledge_recovery(admission, expected_prefix_sha256=prefix)
+                self.assertTrue(journal._poisoned)
+                self.assertIsNone(journal._local_recovery_ack)
+                self.assertEqual(journal._closures, {})
+                self.assertEqual((state / (events[0]["cycle_id"] + ".jsonl")).read_bytes(), self.raw(events))
+                self.assertEqual(queue.read_bytes(), queue_raw)
+
+    def test_recovery_journal_root_creation_and_each_ready_sync_fault_preserve_evidence(self):
+        import os
+        from unittest.mock import patch
+        for kind in ("mkdir", "open", "sync_child", "sync_parent", "sync_receipt"):
+            with self.subTest(kind=kind):
+                _, _, state, events, _, journal, ready = self.fresh()
+                name = events[0]["cycle_id"] + ".jobs"
+                original = journal._raw
+                calls = []
+                real_open, real_mkdir, real_sync = os.open, os.mkdir, os.fsync
+                def opened(target, *args, **kwargs):
+                    if kind == "open" and target == name: raise OSError("synthetic root open fault")
+                    return real_open(target, *args, **kwargs)
+                def made(target, *args, **kwargs):
+                    if kind == "mkdir" and target == name: raise OSError("synthetic root create fault")
+                    return real_mkdir(target, *args, **kwargs)
+                def synced(fd):
+                    calls.append(fd)
+                    ordinal = {"sync_child": 1, "sync_parent": 2, "sync_receipt": 3}.get(kind)
+                    if len(calls) == ordinal: raise OSError("synthetic root sync fault")
+                    return real_sync(fd)
+                with patch.object(os, "open", side_effect=opened), patch.object(os, "mkdir", side_effect=made), patch.object(os, "fsync", side_effect=synced):
+                    with self.assertRaises(OSError): journal.initialize_jobs_and_ready(ready)
+                self.assertTrue(journal._poisoned)
+                self.assertEqual(journal._raw, original)
+                self.assertEqual(journal._events[-1]["event"], "opened")
+                self.assertEqual((state / name).exists(), kind != "mkdir")
+                with self.assertRaises(ValueError): journal.initialize_jobs_and_ready(ready)
+                journal.release()
+                if kind == "sync_receipt":
+                    inspection = self.acquire(Path(events[0]["queue_path"]), events)
+                    self.assertEqual(inspection.snapshot()["tail"]["event"], "recovery_ready")
+                    inspection.release()
+                else:
+                    with self.assertRaises(ValueError): self.acquire(Path(events[0]["queue_path"]), events)
+
+    def test_recovery_journal_write_flush_short_write_and_sync_faults_never_ack_or_retry(self):
+        from unittest.mock import patch
+        for stage in ("ready", "admission", "reserved"):
+            for fault in ("write", "short", "flush", "sync"):
+                with self.subTest(stage=stage, fault=fault):
+                    if stage == "ready":
+                        _, _, state, events, _, journal, ready = self.fresh()
+                        action = lambda: journal.initialize_jobs_and_ready(ready)
+                    else:
+                        _, queue, state, events, pins = self.fixture()
+                        journal = self.adopt(self.acquire(queue, events), pins)
+                        admission, prefix = self.admission(journal)
+                        if stage == "admission": action = lambda: journal.acknowledge_recovery(admission, expected_prefix_sha256=prefix)
+                        else:
+                            journal.acknowledge_recovery(admission, expected_prefix_sha256=prefix)
+                            reserved = self.patch(journal._events[-1])
+                            reserved.update(event="step_reserved", recovery_state=None, counters=reserved["counters"] | {"steps": 1})
+                            action = lambda: journal.append(reserved)
+                    raw, sequence = journal._raw, len(journal._events)
+                    stream = journal._stream
+                    class StreamFault:
+                        def fileno(self): return stream.fileno()
+                        def close(self): return stream.close()
+                        def write(self, value):
+                            if fault == "write": raise OSError("synthetic write fault")
+                            return stream.write(value[:len(value)//2] if fault == "short" else value)
+                        def flush(self):
+                            if fault == "flush": raise OSError("synthetic flush fault")
+                            return stream.flush()
+                    journal._stream = StreamFault()
+                    real_sync = orchestrator.os.fsync
+                    def sync(fd):
+                        if fault == "sync" and fd == stream.fileno(): raise OSError("synthetic receipt sync fault")
+                        return real_sync(fd)
+                    with patch.object(orchestrator.os, "fsync", side_effect=sync):
+                        with self.assertRaises(OSError): action()
+                    self.assertTrue(journal._poisoned)
+                    self.assertEqual(journal._raw, raw)
+                    self.assertEqual(len(journal._events), sequence)
+                    landed = (state / (events[0]["cycle_id"] + ".jsonl")).read_bytes()
+                    self.assertTrue(landed.startswith(raw))
+                    with self.assertRaises(ValueError): action()
+                    self.assertEqual((state / (events[0]["cycle_id"] + ".jsonl")).read_bytes(), landed)
+                    if stage == "admission": self.assertIsNone(journal._local_recovery_ack)
+
+    def test_recovery_journal_lost_admission_ack_is_unknown_and_next_process_epoch_is_fresh(self):
+        from unittest.mock import patch
+        _, queue, _, events, pins = self.fixture()
+        journal = self.adopt(self.acquire(queue, events), pins)
+        admission, prefix = self.admission(journal)
+        with patch.object(orchestrator.os, "fsync", side_effect=OSError("lost admission acknowledgment")):
+            with self.assertRaises(OSError): journal.acknowledge_recovery(admission, expected_prefix_sha256=prefix)
+        self.assertIsNone(journal._local_recovery_ack)
+        self.assertEqual(journal._events[-1]["event"], "recovery_ready")
+        journal.release()
+        next_owner = self.acquire(queue, events)
+        self.assertEqual(next_owner.snapshot()["tail"]["event"], "recovery_admitted")
+        next_journal = self.adopt(next_owner, pins, epoch="f" * 32)
+        self.assertIsNone(next_journal.recovery_evidence()["local_recovery_ack"])
+        admission, prefix = self.admission(next_journal)
+        next_journal.acknowledge_recovery(admission, expected_prefix_sha256=prefix)
+        self.assertEqual(next_journal._events[-1]["old_tail_acknowledgment"], "unknown")
+        self.assertEqual(next_journal._closures, {})
+
+    def test_recovery_journal_release_attempts_all_closes_once_after_a_close_error(self):
+        import os
+        from unittest.mock import patch
+        _, queue, _, events, pins = self.fixture()
+        owner = self.acquire(queue, events)
+        journal = self.adopt(owner, pins)
+        descriptors = [journal._lock, *reversed(journal._fds)]
+        real_close, closed = os.close, []
+        def close(fd):
+            closed.append(fd)
+            real_close(fd)
+            if len(closed) == 1: raise OSError("synthetic close acknowledgment fault")
+        with patch.object(os, "close", side_effect=close):
+            with self.assertRaises(OSError): journal.release()
+            owner.release()
+            journal.release()
+        self.assertEqual(closed, descriptors)
+        self.assertEqual(len(closed), len(set(closed)))
+        self.assertTrue(journal._poisoned)
+        for fd in descriptors:
+            with self.assertRaises(OSError): os.fstat(fd)
+
+    def test_recovery_journal_contender_process_and_inherited_owner_cannot_admit(self):
+        import subprocess
+        from unittest.mock import patch
+        _, queue, _, events, pins = self.fixture()
+        owner = self.acquire(queue, events)
+        with patch.object(orchestrator.os, "getpid", return_value=owner._pid + 1):
+            with self.assertRaises(ValueError): self.adopt(owner, pins)
+        script = """import importlib.machinery,importlib.util,sys
+from pathlib import Path
+sys.path.insert(0,str(Path(sys.argv[1]).parent))
+loader=importlib.machinery.SourceFileLoader('recovery_contender',sys.argv[1]);spec=importlib.util.spec_from_loader(loader.name,loader);m=importlib.util.module_from_spec(spec);loader.exec_module(m)
+try:m._RecoverableCycleJournal.acquire_for_recovery(sys.argv[2],sys.argv[3])
+except BlockingIOError:print('contended');sys.exit(0)
+sys.exit(3)
+"""
+        child = subprocess.run([sys.executable, "-B", "-c", script, str(ROOT / "atlas-agent-orchestrator"), str(queue), events[0]["cycle_id"]],
+                               capture_output=True, text=True, timeout=5)
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertEqual(child.stdout.strip(), "contended")
+        owner.release()
+        next_owner = self.acquire(queue, events)
+        next_owner.release()
+
+
+
+    def test_recovery_journal_every_acquisition_open_lock_and_read_fault_closes_owned_fds(self):
+        import collections
+        import fcntl
+        import os
+        from unittest.mock import patch
+        _, queue, _, events, _ = self.fixture()
+        real_open, real_close = os.open, os.close
+        successful_opens = []
+        def observed(name, *args, **kwargs):
+            successful_opens.append(name)
+            return real_open(name, *args, **kwargs)
+        with patch.object(os, "open", side_effect=observed): owner = self.acquire(queue, events)
+        owner.release()
+        faults = list(range(1, len(successful_opens) + 1)) + ["lock", "read"]
+        for fault in faults:
+            with self.subTest(fault=fault):
+                _, queue, state, events, _ = self.fixture()
+                receipt = state / (events[0]["cycle_id"] + ".jsonl")
+                raw, opened, closed, calls = receipt.read_bytes(), [], [], []
+                def opening(name, *args, **kwargs):
+                    calls.append(name)
+                    if fault == len(calls): raise OSError("synthetic acquisition open fault")
+                    fd = real_open(name, *args, **kwargs)
+                    opened.append(fd)
+                    return fd
+                def closing(fd):
+                    closed.append(fd)
+                    return real_close(fd)
+                real_lock, real_read = fcntl.flock, os.pread
+                def locking(*args):
+                    if fault == "lock": raise OSError("synthetic acquisition lock fault")
+                    return real_lock(*args)
+                def reading(*args):
+                    if fault == "read": raise OSError("synthetic acquisition read fault")
+                    return real_read(*args)
+                with patch.object(os, "open", side_effect=opening), patch.object(os, "close", side_effect=closing), patch.object(fcntl, "flock", side_effect=locking), patch.object(os, "pread", side_effect=reading):
+                    with self.assertRaises(OSError): self.Journal.acquire_for_recovery(str(queue), events[0]["cycle_id"])
+                self.assertEqual(collections.Counter(opened), collections.Counter(closed))
+                self.assertEqual(receipt.read_bytes(), raw)
+
+    def test_recovery_journal_each_new_opened_sync_failure_poisons_before_jobs_creation(self):
+        from unittest.mock import patch
+        real_sync = orchestrator.os.fsync
+        for ordinal in range(1, 9):
+            with self.subTest(ordinal=ordinal):
+                _, queue, state, events, pins = self.fixture(existing=False)
+                first = events[0]
+                journal = self.Journal(str(queue), pins, first["pins_sha256"], first["limits"], cycle_id=first["cycle_id"],
+                    acknowledged_closures={}, controller_epoch=first["controller_epoch"], origin=first["origin"])
+                self.addCleanup(journal.release)
+                calls = []
+                def sync(fd):
+                    calls.append(fd)
+                    if len(calls) == ordinal: raise OSError("synthetic v2 opened sync fault")
+                    return real_sync(fd)
+                with patch.object(orchestrator.os, "fsync", side_effect=sync):
+                    with self.assertRaises(OSError): journal.acquire_and_open(self.patch(first))
+                self.assertEqual(len(calls), ordinal)
+                self.assertTrue(journal._poisoned)
+                self.assertEqual(journal._events, [])
+                self.assertFalse((state / (first["cycle_id"] + ".jobs")).exists())
+                with self.assertRaises(ValueError): journal.acquire_and_open(self.patch(first))
+                journal.release()
+
+    def test_recovery_journal_only_own_successful_close_issues_a_new_witness(self):
+        _, queue, state, events, pins = self.fixture()
+        closures = {}
+        journal = self.adopt(self.acquire(queue, events), pins, closures=closures)
+        admission, prefix = self.admission(journal)
+        journal.acknowledge_recovery(admission, expected_prefix_sha256=prefix)
+        terminal = self.patch(journal._events[-1])
+        terminal.update(event="terminal", controller_reason="budget_stop", terminal_outcome="budget_stop")
+        terminal["recovery_state"]["disposition"] = {"action": "halt", "reason": "budget_stop", "outcome": "budget_stop"}
+        witness = journal.close(terminal)
+        self.assertEqual(witness, (events[0]["queue_key"], events[0]["cycle_id"], hashlib.sha256(journal._line(journal._events[-1])).hexdigest()))
+        self.assertEqual(closures, {witness[:2]: witness[2]})
+        self.assertEqual(journal._events[-1]["recovery_state"], journal._events[-2]["recovery_state"])
+        journal.release()
+        receipt = state / (events[0]["cycle_id"] + ".jsonl")
+        raw = receipt.read_bytes()
+        observation = self.acquire(queue, events)
+        self.assertEqual(observation.snapshot()["tail"]["event"], "closed")
+        report = self.adopt(observation, pins, epoch="f" * 32, closures={})
+        self.assertIsNone(report.recovery_evidence()["local_recovery_ack"])
+        self.assertEqual(report.recovery_evidence()["tail"]["event"], "closed")
+        self.assertEqual(report._closures, {})
+        observation.release()
+        report.release()
+        self.assertEqual(receipt.read_bytes(), raw)
+
+    def test_recovery_journal_lifecycle_fields_root_exclusivity_and_repeat_admission_refuse(self):
+        from unittest.mock import patch
+        _, queue, state, events, _, journal, ready = self.fresh()
+        jobs = state / (events[0]["cycle_id"] + ".jobs")
+        jobs.mkdir()
+        with self.assertRaises((ValueError, FileExistsError)): journal.initialize_jobs_and_ready(ready)
+        self.assertTrue(journal._poisoned)
+        self.assertEqual(journal._events[-1]["event"], "opened")
+        for name in ("recovery_ready", "recovery_admitted", "closed", "opened"):
+            _, _, _, _, _, fresh, patch_value = self.fresh()
+            patch_value["event"] = name
+            with self.assertRaises(ValueError): fresh.append(patch_value)
+            self.assertTrue(fresh._poisoned)
+        _, queue, state, events, pins = self.fixture()
+        owner = self.acquire(queue, events)
+        journal = self.adopt(owner, pins)
+        admission, prefix = self.admission(journal)
+        journal.acknowledge_recovery(admission, expected_prefix_sha256=prefix)
+        raw = journal._raw
+        with self.assertRaises(ValueError): journal.acknowledge_recovery(admission, expected_prefix_sha256=prefix)
+        self.assertTrue(journal._poisoned)
+        self.assertEqual(journal._raw, raw)
+        self.assertEqual((state / (events[0]["cycle_id"] + ".jsonl")).read_bytes(), raw)
+        _, queue, _, events, pins = self.fixture(existing=False)
+        with patch.object(orchestrator.os, "open", side_effect=AssertionError("constructor I/O")):
+            pure = self.Journal(str(queue), pins, events[0]["pins_sha256"], events[0]["limits"], cycle_id=events[0]["cycle_id"],
+                acknowledged_closures={}, controller_epoch="e" * 32, origin=events[0]["origin"])
+            pure.release()
+
+
+
 class CycleAdapterHarness:
     """In-memory public-seam doubles; never runs a command or opens a queue."""
     def __init__(self, *, ids=None, role_max=1, max_roles=8, max_claims=10, max_steps=20):
@@ -2065,6 +3031,432 @@ class InputGuardFixture:
         return path
 
 
+class RecoveryTrustTests(unittest.TestCase):
+    class Cancellation:
+        def __init__(self): self.stopped, self.error = False, None
+        def is_set(self):
+            if self.error: raise self.error
+            return self.stopped
+
+    def fixture(self, *, stages=0, qualified=True, second=False, dependency=False, terminal=False, no_launch=False, baseline_complete=False):
+        f = InputGuardFixture(self)
+        if qualified:
+            f.item["metadata"]["local_execution_v1"] = {"policy_id": "local-luna-unit-v1", "role_purposes": {
+                "implementation": "implementation", "test-runner": "validation", "code-review": "review",
+                "semantic-alignment": "goal-review", "evidence-rollup": "review"}, "changed_interfaces": ["Scoped file"],
+                "unresolved_questions": [], "complexity_flags": []}
+        if second or dependency:
+            other = copy.deepcopy(f.item)
+            other.update(id="other", operation_id="operation:other", title="Other synthetic item")
+            f.payload["work_items"].append(other)
+            if dependency:
+                other["status"] = "done"
+                f.item["scheduler"]["depends_on"] = ["other"]
+        if second:
+            f.pins["admitted_item_ids"] = sorted([f.source_id, "other"])
+        f.write_queue(); f.repin()
+        if baseline_complete:
+            f.declared_resume(complete=True)
+        self.assertFalse(f.observe()["changed"])
+        snapshot = copy.deepcopy(f.frozen["source_snapshot"])
+        first = receipt_event()
+        first.update(queue_path=str(f.queue), queue_key=hashlib.sha256(str(f.queue).encode()).hexdigest(), cycle_id=f.frozen["cycle_id"],
+                     pins_sha256=f.frozen["pins_raw_sha256"], admitted_fingerprints={sid: row["immutable_sha256"] for row in f.pins["item_closure"] for sid in f.pins["admitted_item_ids"] if sid == row["item_id"]})
+        first["limits"].update(max_steps=8, max_claims=8, max_roles=8, role_max=1, cycle_seconds=60, stop_file=str(f.root / "stop"))
+        origin = {"boot_id": "12345678-1234-1234-1234-123456789abc", "entry_monotonic": 100.0, "pins_path": str(f.pins_path)}
+        journal = orchestrator._RecoverableCycleJournal(str(f.queue), f.pins, f.frozen["pins_raw_sha256"], first["limits"],
+            cycle_id=f.frozen["cycle_id"], acknowledged_closures={}, controller_epoch="d" * 32, origin=origin)
+        self.addCleanup(journal.release)
+        patch = {key: copy.deepcopy(first[key]) for key in orchestrator._CycleJournal._PATCH} | {"recovery_state": None}
+        journal.acquire_and_open(patch)
+        capsule = {"source_snapshot": snapshot, "progress_by_item": copy.deepcopy(f.frozen["progress_by_item"]), "done_ids": [],
+            "cancellation": {"cancelled": False, "cancel_reason": None}, "jobs_identity": None,
+            "disposition": {"action": "continue", "reason": None, "outcome": None}, "settlement": None}
+        journal.initialize_jobs_and_ready(patch | {"event": "recovery_ready", "recovery_state": capsule})
+        def emit(name, **updates):
+            row = {key: copy.deepcopy(journal._events[-1][key]) for key in journal._PATCH}
+            row.update(event=name, elapsed_seconds=len(journal._events) / 10, recovery_state=None)
+            row.update(updates); journal.append(row)
+        targets = [(f.source_id, index) for index in range(stages or int(no_launch))] + ([("other", 0)] if second and stages else [])
+        for ordinal, (sid, role) in enumerate(targets):
+            f.reload()
+            by_id = {item["id"]: item for item in f.payload["work_items"]}
+            selected = f.provider.project(by_id[sid], by_id)
+            expected = f.observe("before_claim", selected.to_dict())["trusted_expectation"]
+            count = journal._events[-1]["counters"]
+            emit("step_reserved", counters=count | {"steps": count["steps"] + 1})
+            emit("step_started", **dict.fromkeys(journal._IDENTITY), effects=journal._empty_effects())
+            effects = journal._empty_effects(); effects["claim"] = {"attempted": False, "ack": "pending"}
+            emit("claim_intent", operation_id=selected.operation_id, source_id=sid, effects=effects,
+                 counters=journal._events[-1]["counters"] | {"claims_reserved": count["claims_reserved"] + 1})
+            held = f.provider.claim(selected)
+            self.assertIsNotNone(held)
+            f.reload(); item = next(item for item in f.payload["work_items"] if item["id"] == sid)
+            claim = copy.deepcopy(item["claim"])
+            effects["claim"] = {"attempted": True, "ack": "acknowledged"}
+            emit("claimed", claim_key=orchestrator.atlas_work_items.content_hash(claim), effects=copy.deepcopy(effects))
+            if no_launch:
+                returned = orchestrator.atlas_work_items.OperationResult("blocked", 125,
+                    "Bounded supervisor did not launch this held claim.", {"supervisor_no_launch": True})
+            else:
+                effects["launch"] = {"attempted": False, "ack": "pending"}
+                emit("launch_intent", counters=journal._events[-1]["counters"] | {"roles_reserved": count["roles_reserved"] + 1}, effects=copy.deepcopy(effects))
+                invocation = format(ordinal + 1, "032x")
+                returned = f.stage(held, role, invocation=invocation)
+                job = f.jobs / ("atlas-work-item-" + orchestrator.atlas_work_items.safe_id(sid) + "-" + invocation)
+                returned.evidence.update(job_dir=str(job), operation_path=str(job / "operation.json"), output_path=str(job / "worker-output.txt"))
+                command = [str(f.runtime / "templates/local-automation-runtime/atlas-agent-role-runner"), "--command-config", str(f.config), "--max-roles", "1"]
+                item["process_uncertainty"] = {"status": "unresolved", "invocation_id": invocation, "job_dir": str(job),
+                    "command_sha256": hashlib.sha256(json.dumps(command).encode()).hexdigest(), "started_at": "2026-10-16T00:00:00Z"}
+                f.write_queue()
+            f.provider.record_result(held, returned)
+            f.reload()
+            original = returned.to_dict(); digest = orchestrator.atlas_work_items.content_hash(original)
+            if not no_launch:
+                effects["launch"] = {"attempted": True, "ack": "acknowledged"}
+                emit("worker_returned", invocation_id=invocation, result_sha256=digest, effects=copy.deepcopy(effects))
+            effects["result"] = {"attempted": False, "ack": "pending"}
+            emit("result_intent", result_sha256=digest, effects=copy.deepcopy(effects))
+            effects["result"] = {"attempted": True, "ack": "acknowledged"}
+            emit("result_acknowledged", effects=copy.deepcopy(effects))
+            assessment = ({"decision": "stop", "reason": None, "new_completed_roles": []} if no_launch
+                          else orchestrator._bounded_result_assessment(original, expected))
+            if not no_launch:
+                self.assertIn(assessment["decision"], {"continue_candidate", "done_candidate"})
+                f.frozen["progress_by_item"][sid] = {"run_id": original["evidence"]["team_run"]["run_id"], "completed_roles": sorted(original["evidence"]["completed_roles"])}
+            capsule = copy.deepcopy(journal._events[1]["recovery_state"])
+            capsule.update(progress_by_item=copy.deepcopy(f.frozen["progress_by_item"]), settlement={"result": original, "claim": claim,
+                "trusted_expectation": expected, "assessment": assessment}, disposition={"action": "done" if assessment["decision"] == "done_candidate" else "continue", "reason": None, "outcome": None})
+            if no_launch:
+                capsule["disposition"] = {"action": "halt", "reason": "blocked", "outcome": "blocked"}
+            capsule["done_ids"] = sorted(source for source, progress in capsule["progress_by_item"].items() if len(progress["completed_roles"]) == 5)
+            emit("claim_settled", recovery_state=capsule, stored_result_sha256=digest,
+                 counters=journal._events[-1]["counters"] | {"observed_completed_roles": count["observed_completed_roles"] + len(assessment["new_completed_roles"])})
+        if terminal:
+            row = {key: copy.deepcopy(journal._events[-1][key]) for key in journal._PATCH}
+            row.update(event="terminal", controller_reason="completed" if stages == 5 else "budget_stop", terminal_outcome="completed" if stages == 5 else "budget_stop")
+            row["recovery_state"]["disposition"] = {"action": "halt", "reason": row["controller_reason"], "outcome": row["terminal_outcome"]}
+            journal.close(row)
+        journal.release()
+        live = {key: copy.deepcopy(f.frozen[key]) for key in ("pins_path", "pins_raw_sha256", "cycle_id")}
+        live.update(source_snapshot=None, progress_by_item={})
+        return f, self.reopen(f), live
+
+    def reopen(self, f):
+        owner = orchestrator._RecoverableCycleJournal.acquire_for_recovery(str(f.queue), f.frozen["cycle_id"])
+        self.addCleanup(owner.release)
+        journal = orchestrator._RecoverableCycleJournal.from_recovery_candidate(owner, f.pins, f.frozen["pins_raw_sha256"],
+            owner.snapshot()["tail"]["limits"], controller_epoch="e" * 32, acknowledged_closures={})
+        self.addCleanup(journal.release)
+        return journal
+
+    def validate(self, f, journal, live, *, monotonic=None, cancellation=None, boot_id=None):
+        return orchestrator._admit_cycle_recovery(f.pins, live, journal=journal,
+            boot_id=boot_id or "12345678-1234-1234-1234-123456789abc", monotonic=monotonic or (lambda: 120.0),
+            cancellation=cancellation or self.Cancellation())
+
+    def rewrite(self, f, journal, mutation):
+        journal.release()
+        receipt = f.jobs.parent / (f.frozen["cycle_id"] + ".jsonl")
+        events = orchestrator._decode_cycle_receipt_v2(receipt.read_bytes())
+        mutation(events)
+        receipt.write_bytes(b"".join(orchestrator._CycleJournal._line(row) for row in events))
+        return self.reopen(f)
+
+    def test_recovery_trust_ready_seed_is_sealed_and_requires_this_process_ack_then_one_consume(self):
+        f, journal, live = self.fixture()
+        before, raw = copy.deepcopy(live), journal._raw
+        validated = self.validate(f, journal, live)
+        self.assertEqual(validated["status"], "continuation_candidate", validated)
+        self.assertTrue(validated["observation"]["validated"])
+        seed = validated["seed"]
+        self.assertIs(type(seed._payload), bytes)
+        self.assertEqual(live, before); self.assertEqual(journal._raw, raw)
+        with self.assertRaises(ValueError): orchestrator._recovery_seed_state(seed, journal=journal)
+        first_patch = seed.admission_patch(elapsed_seconds=21)
+        first_patch["counters"]["steps"] = 99
+        patch = seed.admission_patch(elapsed_seconds=21)
+        self.assertEqual(patch["counters"]["steps"], 0)
+        journal.acknowledge_recovery(patch, expected_prefix_sha256=validated["observation"]["prefix_sha256"])
+        state = orchestrator._recovery_seed_state(seed, journal=journal)
+        self.assertEqual(state["elapsed_seconds"], 21)
+        self.assertEqual(state["tail_patch"]["event"], "recovery_admitted")
+        state["frozen"]["progress_by_item"][f.source_id]["completed_roles"].append("tampered")
+        state = orchestrator._recovery_seed_state(seed, journal=journal)
+        self.assertEqual(state["frozen"]["progress_by_item"][f.source_id]["completed_roles"], [])
+        inputs = {key: copy.deepcopy(state[key]) for key in ("queue_path", "pins_path", "pins_raw_sha256", "cycle_id", "limits", "admitted_item_ids")}
+        inputs.update(entry_monotonic=state["origin"]["entry_monotonic"], progress_by_item=copy.deepcopy(state["frozen"]["progress_by_item"]))
+        with self.assertRaises(ValueError): orchestrator._consume_recovery_seed(seed, inputs | {"entry_monotonic": 0}, journal=journal)
+        self.assertEqual(orchestrator._consume_recovery_seed(seed, inputs, journal=journal)["counters"]["steps"], 0)
+        with self.assertRaises(ValueError): orchestrator._consume_recovery_seed(seed, inputs, journal=journal)
+        self.assertEqual(live, before)
+
+    def test_recovery_trust_settled_roles_keep_logical_run_across_invocation_paths_without_marker_pid(self):
+        from unittest.mock import patch
+        f, journal, live = self.fixture(stages=2)
+        self.assertNotIn("pid", f.item["process_uncertainty"])
+        with patch.object(orchestrator.atlas_work_items, "workflow_run_record", side_effect=AssertionError("not pure")):
+            validated = self.validate(f, journal, live)
+        self.assertEqual(validated["status"], "continuation_candidate", validated)
+        self.assertEqual(validated["observation"]["counters"]["observed_completed_roles"], 2)
+        self.assertEqual(len(validated["observation"]["progress_by_item"][f.source_id]["completed_roles"]), 2)
+        settlements = [row for row in journal._events if row["event"] == "claim_settled"]
+        self.assertNotEqual(settlements[0]["invocation_id"], settlements[1]["invocation_id"])
+        self.assertEqual(settlements[0]["recovery_state"]["progress_by_item"][f.source_id]["run_id"], settlements[1]["recovery_state"]["progress_by_item"][f.source_id]["run_id"])
+
+    def test_recovery_trust_each_items_latest_settlement_is_required(self):
+        f, journal, live = self.fixture(stages=1, second=True)
+        validation = self.validate(f, journal, live)
+        self.assertEqual(validation["status"], "continuation_candidate", validation)
+        sealed = orchestrator._cycle_guard_json(validation["seed"]._payload)
+        self.assertEqual(set(sealed["settlement_bindings"]), {f.source_id, "other"})
+        self.assertNotEqual(sealed["settlement_bindings"][f.source_id]["invocation_id"], sealed["settlement_bindings"]["other"]["invocation_id"])
+        f.reload(); f.payload["work_items"][0]["result"]["summary"] = "changed first item"
+        f.write_queue()
+        refused = self.validate(f, journal, live)
+        self.assertEqual(refused["status"], "reconciliation_required")
+        self.assertIsNone(refused["seed"])
+        self.assertIn("latest settlement", refused["reason"])
+
+    def test_recovery_trust_baseline_pin_bindings_refuse_before_guard(self):
+        from unittest.mock import patch
+        mutations = [lambda s: s["input_digests"].update({"/extra": "f" * 64}),
+            lambda s: s.update(template_candidates=sorted(s["template_candidates"] + [next(path for path in s["input_digests"] if path not in s["template_candidates"])])),
+            lambda s: s.update(runtime_head="f" * 40), lambda s: s["execution_heads"].update({next(iter(s["execution_heads"])): "f" * 40}),
+            lambda s: s["entry_changes"][next(iter(s["entry_changes"]))].append({"path": "outside.txt", "index_sha256": "a" * 64,
+                "worktree_sha256": "b" * 64, "index_state": "unchanged", "worktree_state": "modified"})]
+        for mutate in mutations:
+            with self.subTest(mutation=mutate):
+                f, journal, live = self.fixture()
+                def change(events):
+                    for row in events:
+                        if row["recovery_state"] is not None: mutate(row["recovery_state"]["source_snapshot"])
+                journal = self.rewrite(f, journal, change)
+                before = copy.deepcopy(live)
+                with patch.object(orchestrator, "_observe_cycle_inputs", side_effect=AssertionError("guard consumed unbound baseline")):
+                    refused = self.validate(f, journal, live)
+                self.assertEqual(refused["status"], "reconciliation_required")
+                self.assertIn("original pins", refused["reason"])
+                self.assertEqual(live, before)
+        f, journal, live = self.fixture(dependency=True)
+        def change(events):
+            for row in events:
+                if row["recovery_state"] is not None: row["recovery_state"]["source_snapshot"]["immutable_inputs"]["other"]["title"] = "repinned dependency"
+        journal = self.rewrite(f, journal, change)
+        with patch.object(orchestrator, "_observe_cycle_inputs", side_effect=AssertionError("unbound closure")):
+            refused = self.validate(f, journal, live)
+        self.assertIn("closure fingerprint", refused["reason"])
+
+    def test_recovery_trust_original_pins_path_and_explicit_routing_cannot_be_replaced(self):
+        from unittest.mock import patch
+        f, journal, live = self.fixture()
+        alternate = f.root / "equal-copy.json"; alternate.write_bytes(f.pins_path.read_bytes())
+        changed = copy.deepcopy(live); changed["pins_path"] = str(alternate)
+        real_read, reads = orchestrator._cycle_guard_read, []
+        def read(path):
+            reads.append(path)
+            self.assertNotEqual(path, str(alternate))
+            return real_read(path)
+        with patch.object(orchestrator, "_cycle_guard_read", side_effect=read): refused = self.validate(f, journal, changed)
+        self.assertEqual(refused["status"], "reconciliation_required")
+        self.assertEqual(reads, [])
+        f, journal, live = self.fixture(qualified=False)
+        with patch.object(orchestrator, "_observe_cycle_inputs", side_effect=AssertionError("unqualified guard")):
+            refused = self.validate(f, journal, live)
+        self.assertIn("qualified explicit", refused["reason"])
+
+    def test_recovery_trust_current_source_scope_template_and_pins_drift_never_install(self):
+        for kind in ("spec", "registry", "candidate", "scope", "head", "pins"):
+            with self.subTest(kind=kind):
+                f, journal, live = self.fixture()
+                if kind == "spec": f.spec.write_text("changed source")
+                elif kind == "registry": f.registry.write_text('{}')
+                elif kind == "candidate": (f.templates / "new.json").write_text('{}')
+                elif kind == "scope": (f.execution / "outside.txt").write_text("outside scope")
+                elif kind == "head":
+                    (f.execution / "a.txt").write_text("changed head"); f.commit(f.execution)
+                else: f.pins_path.write_bytes(f.pins_path.read_bytes() + b" ")
+                before = copy.deepcopy(live)
+                refused = self.validate(f, journal, live)
+                self.assertEqual(refused["status"], "reconciliation_required")
+                self.assertIsNone(refused["seed"]); self.assertEqual(live, before)
+        f, journal, live = self.fixture(stages=1)
+        (f.execution / "a.txt").write_text("valid in-scope worker change")
+        self.assertEqual(self.validate(f, journal, live)["status"], "continuation_candidate")
+
+    def test_recovery_trust_result_claim_and_resolved_marker_must_match_latest_item(self):
+        for kind in ("result", "claim", "marker_missing", "marker_invocation", "marker_job", "marker_command", "marker_resolved", "metadata"):
+            with self.subTest(kind=kind):
+                f, journal, live = self.fixture(stages=1)
+                f.reload()
+                if kind == "result": f.item["result"]["summary"] = "changed"
+                elif kind == "claim": f.item["previous_claims"].append({"unrelated": "claim"})
+                elif kind == "marker_missing": f.item.pop("process_uncertainty")
+                elif kind == "marker_invocation": f.item["process_uncertainty"]["invocation_id"] = "f" * 32
+                elif kind == "marker_job": f.item["process_uncertainty"]["job_dir"] = "/foreign"
+                elif kind == "marker_command": f.item["process_uncertainty"]["command_sha256"] = "f" * 64
+                elif kind == "marker_resolved": f.item["process_uncertainty"]["status"] = "unresolved"
+                else: f.item["workflow_runs"][-1]["goal_acceptance"] = {}
+                f.write_queue()
+                refused = self.validate(f, journal, live)
+                self.assertEqual(refused["status"], "reconciliation_required")
+                self.assertIsNone(refused["seed"])
+
+    def test_recovery_trust_foreign_invocation_path_refuses_before_any_target_probe(self):
+        from unittest.mock import patch
+        f, journal, live = self.fixture(stages=1)
+        f.reload()
+        old = f.item["result"]["evidence"]["team_run_path"]
+        foreign = old.replace("00000000000000000000000000000001", "f" * 32)
+        f.item["result"]["evidence"]["team_run_path"] = foreign
+        f.item["workflow_runs"][-1]["artifacts"]["team_run_path"] = foreign
+        changed_result = copy.deepcopy(f.item["result"]); f.write_queue()
+        def change(events):
+            digest = orchestrator.atlas_work_items.content_hash(changed_result)
+            for row in events:
+                if row["result_sha256"] is not None: row["result_sha256"] = digest
+                if row["stored_result_sha256"] is not None: row["stored_result_sha256"] = digest
+                if row["event"] == "claim_settled": row["recovery_state"]["settlement"]["result"] = changed_result
+        journal = self.rewrite(f, journal, change)
+        real_read, reads = orchestrator._cycle_guard_read, []
+        def read(path):
+            reads.append(path)
+            self.assertNotEqual(path, foreign, "foreign invocation target was probed")
+            return real_read(path)
+        with patch.object(orchestrator, "_cycle_guard_read", side_effect=read): refused = self.validate(f, journal, live)
+        self.assertIn("exact invocation", refused["reason"])
+        self.assertNotIn(foreign, reads)
+
+    def test_recovery_trust_loaded_run_outputs_rollup_and_links_are_verified(self):
+        import os
+        for kind in ("source_id", "output", "rollup", "link"):
+            with self.subTest(kind=kind):
+                f, journal, live = self.fixture(stages=1)
+                artifact = Path(f.item["result"]["evidence"]["team_run_path"])
+                if kind == "rollup": Path(f.item["result"]["evidence"]["team_rollup_path"]).write_text("changed rollup")
+                elif kind == "link":
+                    backup = f.root / "run.json"; artifact.rename(backup); os.symlink(backup, artifact)
+                else:
+                    value = json.loads(artifact.read_text())
+                    if kind == "source_id": value["work_item_id"] = "other"
+                    else: value["role_results"]["implementation"]["outputs"] = {}
+                    artifact.write_text(json.dumps(value))
+                self.assertEqual(self.validate(f, journal, live)["status"], "reconciliation_required")
+
+    def test_recovery_trust_deadline_stop_and_terminal_return_validated_observations_only(self):
+        for kind in ("deadline", "stop", "inspection", "terminal"):
+            with self.subTest(kind=kind):
+                f, journal, live = self.fixture(stages=5 if kind == "terminal" else 0, terminal=kind == "terminal")
+                cancellation = self.Cancellation()
+                if kind == "stop": cancellation.stopped = True
+                elif kind == "inspection": cancellation.error = OSError("stop inspection failed")
+                readings = iter([120, 160 if kind == "deadline" else 120])
+                raw = journal._raw
+                observed = self.validate(f, journal, live, monotonic=lambda: next(readings), cancellation=cancellation)
+                self.assertEqual(observed["status"], "report_only", observed)
+                self.assertTrue(observed["observation"]["validated"])
+                self.assertIsNone(observed["seed"])
+                self.assertEqual(journal._raw, raw); self.assertEqual(journal._closures, {})
+                self.assertIsNone(journal.recovery_evidence()["local_recovery_ack"])
+
+    def test_recovery_trust_unsafe_frontier_clock_and_all_queue_blockers_never_produce_seed(self):
+        for kind in ("unsafe", "boot", "backward", "nan", "clock_error", "active", "uncertain", "duplicate"):
+            with self.subTest(kind=kind):
+                f, journal, live = self.fixture()
+                if kind == "unsafe":
+                    def change(events): recovery_protocol_append(events, "step_reserved", counters=events[-1]["counters"] | {"steps": 1})
+                    journal = self.rewrite(f, journal, change)
+                elif kind in {"active", "uncertain", "duplicate"}:
+                    f.reload()
+                    f.payload["work_items"].append(copy.deepcopy(f.item) if kind == "duplicate" else {"id": "unrelated", "status": "running" if kind == "active" else "blocked", **({"process_uncertainty": {"status": "unresolved"}} if kind == "uncertain" else {})})
+                    f.write_queue()
+                readings = iter([120, 119])
+                def clock_error(): raise RuntimeError("clock unavailable")
+                observed = self.validate(f, journal, live, boot_id="other" if kind == "boot" else None,
+                    monotonic=clock_error if kind == "clock_error" else (lambda: float("nan")) if kind == "nan" else (lambda: next(readings)) if kind == "backward" else None)
+                self.assertEqual(observed["status"], "reconciliation_required", observed)
+                self.assertIsNone(observed["seed"])
+
+    def test_recovery_trust_lost_ack_released_foreign_and_loaded_ack_cannot_install_seed(self):
+        from unittest.mock import patch
+        f, journal, live = self.fixture()
+        validated = self.validate(f, journal, live); seed = validated["seed"]
+        self.assertIsNotNone(seed, validated)
+        with patch.object(orchestrator.os, "getpid", return_value=seed._pid + 1):
+            with self.assertRaises(ValueError): seed.admission_patch(elapsed_seconds=21)
+        with patch.object(orchestrator.os, "fsync", side_effect=OSError("lost acknowledgment")):
+            with self.assertRaises(OSError): journal.acknowledge_recovery(seed.admission_patch(elapsed_seconds=21), expected_prefix_sha256=validated["observation"]["prefix_sha256"])
+        with self.assertRaises(ValueError): orchestrator._recovery_seed_state(seed, journal=journal)
+        journal.release()
+        owner = orchestrator._RecoverableCycleJournal.acquire_for_recovery(str(f.queue), f.frozen["cycle_id"])
+        self.addCleanup(owner.release)
+        loaded = orchestrator._RecoverableCycleJournal.from_recovery_candidate(owner, f.pins, live["pins_raw_sha256"], owner.snapshot()["tail"]["limits"], controller_epoch="f" * 32, acknowledged_closures={})
+        self.addCleanup(loaded.release)
+        self.assertIsNone(loaded.recovery_evidence()["local_recovery_ack"])
+        with self.assertRaises(ValueError): orchestrator._recovery_seed_state(seed, journal=loaded)
+        self.assertIsNone(live["source_snapshot"]); self.assertEqual(live["progress_by_item"], {})
+
+
+
+    def test_recovery_trust_complete_baseline_is_uncharged_and_no_launch_halt_needs_no_marker(self):
+        f, journal, live = self.fixture(second=True, baseline_complete=True)
+        validated = self.validate(f, journal, live)
+        self.assertEqual(validated["status"], "continuation_candidate", validated)
+        self.assertEqual(validated["observation"]["counters"]["observed_completed_roles"], 0)
+        self.assertEqual(len(validated["observation"]["progress_by_item"][f.source_id]["completed_roles"]), 5)
+        self.assertEqual(validated["observation"]["progress_by_item"]["other"], {"run_id": None, "completed_roles": []})
+        self.assertNotIn("process_uncertainty", f.item)
+        f, journal, live = self.fixture(no_launch=True)
+        raw = journal._raw
+        observed = self.validate(f, journal, live)
+        self.assertEqual(observed["status"], "report_only", observed)
+        self.assertTrue(observed["observation"]["validated"])
+        self.assertIsNone(observed["seed"])
+        self.assertEqual(observed["observation"]["counters"]["observed_completed_roles"], 0)
+        self.assertNotIn("process_uncertainty", f.item)
+        self.assertEqual(journal._raw, raw)
+
+    def test_recovery_trust_changed_final_queue_and_stop_during_preflight_never_install(self):
+        from unittest.mock import patch
+        f, journal, live = self.fixture()
+        original_observe, calls = orchestrator._observe_cycle_inputs, []
+        def observe(*args):
+            frame = original_observe(*args)
+            calls.append(frame)
+            if len(calls) == 1:
+                f.reload(); f.payload["work_items"].append({"id": "new-unrelated", "status": "done"}); f.write_queue()
+            return frame
+        with patch.object(orchestrator, "_observe_cycle_inputs", side_effect=observe): refused = self.validate(f, journal, live)
+        self.assertEqual(refused["status"], "reconciliation_required")
+        self.assertIn("queue changed during", refused["reason"])
+        self.assertIsNone(live["source_snapshot"])
+        f, journal, live = self.fixture()
+        class StopAfterPreflight:
+            calls = 0
+            def is_set(self):
+                self.calls += 1
+                return self.calls > 1
+        observed = self.validate(f, journal, live, cancellation=StopAfterPreflight())
+        self.assertEqual((observed["status"], observed["reason"]), ("report_only", "stop"))
+        self.assertTrue(observed["observation"]["validated"])
+        self.assertIsNone(observed["seed"])
+
+    def test_recovery_trust_seed_rechecks_stop_clock_release_and_authority_before_admission(self):
+        f, journal, live = self.fixture()
+        cancellation = self.Cancellation()
+        validation = self.validate(f, journal, live, cancellation=cancellation)
+        seed = validation["seed"]
+        for elapsed in (True, -1, 19, 60, float("nan"), float("inf")):
+            with self.subTest(elapsed=elapsed), self.assertRaises(ValueError): seed.admission_patch(elapsed_seconds=elapsed)
+        cancellation.stopped = True
+        with self.assertRaises(ValueError): seed.admission_patch(elapsed_seconds=21)
+        cancellation.stopped = False
+        journal.release()
+        with self.assertRaises(ValueError): seed.admission_patch(elapsed_seconds=21)
+        self.assertIsNone(live["source_snapshot"]); self.assertEqual(live["progress_by_item"], {})
+
+
+
 class InputGuardTests(unittest.TestCase):
     def healthy(self, frame):
         self.assertEqual(set(frame), {"changed", "reason", "head_changed", "trusted_expectation"})
@@ -3156,3 +4548,1595 @@ json.dump(results,open(os.environ['ATLAS_TEAM_ROLE_RESULTS_FILE'],'w'))
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RecoveryAdapterHarness(CycleAdapterHarness):
+    """Synthetic adapter effects with the actual strict temp-file v2 journal."""
+    def __init__(self, testcase, **kwargs):
+        import tempfile
+        super().__init__(**kwargs)
+        temporary = tempfile.TemporaryDirectory(prefix="atlas-recovery-adapter-")
+        testcase.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.inputs.update(queue_path=str(self.root / "queue.json"), pins_path=str(self.root / "pins.json"))
+        Path(self.inputs["queue_path"]).write_text('{"work_items":[]}')
+        self.inputs["limits"]["stop_file"] = str(self.root / "stop")
+        self.provider = self.Provider(self)
+        self.provider.store.path = Path(self.inputs["queue_path"])
+        immutable, static = {}, {}
+        for sid in self.ids:
+            operation = self.provider.project(self.rows[sid], self.rows)
+            immutable[sid] = orchestrator._cycle_guard_immutable(operation.to_dict(), [])
+            _, expected = result_assessment_fixture([], [])
+            expected.update(source_id=sid, work_item_id=sid, operation_id=operation.operation_id)
+            static[sid] = {key: value for key, value in expected.items() if key not in {"run_id", "completed_roles_before"}}
+        self.snapshot = {"input_digests": {"/work/template.json": "a" * 64}, "template_candidates": ["/work/template.json"],
+            "runtime_head": "b" * 40, "execution_heads": {"/work/repo": "c" * 40}, "entry_changes": {"/work/repo": []},
+            "immutable_inputs": immutable, "expected_static": static}
+        pins = pins_fixture()
+        pins.update(queue_path=self.inputs["queue_path"], admitted_item_ids=sorted(self.ids), item_closure=[{
+            "item_id": sid, "operation_id": immutable[sid]["operation_id"], "execution_checkout": "/work/repo", "depends_on": [],
+            "immutable_sha256": orchestrator.atlas_work_items.content_hash(immutable[sid])} for sid in self.ids])
+        self.journal = orchestrator._RecoverableCycleJournal(self.inputs["queue_path"], pins, self.inputs["pins_raw_sha256"],
+            self.inputs["limits"], cycle_id=self.inputs["cycle_id"], acknowledged_closures={}, controller_epoch="d" * 32,
+            origin={"boot_id": "12345678-1234-1234-1234-123456789abc", "entry_monotonic": self.inputs["entry_monotonic"],
+                    "pins_path": self.inputs["pins_path"]})
+        testcase.addCleanup(self.journal.release)
+        self.factory_calls, self.factory_transform = [], None
+        # Keep every real write/flush/fsync and add only test observation hooks.
+        append = self.journal._append
+        def hooked(row, **kwargs):
+            self.hit("journal:" + row["event"])
+            if self.fail_event == row["event"] and not self.fail_after_event:
+                self.journal._poisoned = True
+                raise OSError("synthetic pre-append failure")
+            append(row, **kwargs)
+            self.events.append(copy.deepcopy(self.journal._events[-1]))
+            if self.fail_event == row["event"]:
+                self.journal._poisoned = True
+                raise OSError("synthetic lost append return")
+        self.journal._append = hooked
+
+    class Provider(CycleAdapterHarness.Provider):
+        def project(self, item, by_id):
+            operation = super().project(item, by_id)
+            return orchestrator.atlas_work_items.OperationState(**(operation.to_dict() | {
+                "execution_repo": "/work/repo", "write_scope": ["file.txt"]}))
+        def claim(self, operation):
+            held = super().claim(operation)
+            if held is not None:
+                self.h.rows[operation.source_id]["claim"]["pid"] = 123
+            return held
+
+    def capsule_factory(self, *, progress_by_item, done_ids, cancellation, disposition, settlement):
+        self.hit("capsule_factory")
+        values = copy.deepcopy({"progress_by_item": progress_by_item, "done_ids": done_ids, "cancellation": cancellation,
+            "disposition": disposition, "settlement": settlement})
+        self.factory_calls.append(values)
+        result = values | {"source_snapshot": copy.deepcopy(self.snapshot), "jobs_identity": None}
+        return self.factory_transform(result) if self.factory_transform else result
+
+    def run(self):
+        return orchestrator._run_bounded_cycle(self.inputs, provider=self.provider, worker_factory=self.worker_factory,
+            monotonic=self.clock, cancellation=self.cancellation, journal=self.journal, guard=self.guard,
+            recovery_capsule_factory=self.capsule_factory)
+
+    def history(self):
+        receipt = self.root / ".atlas-supervisor" / hashlib.sha256(self.inputs["queue_path"].encode()).hexdigest() / (self.inputs["cycle_id"] + ".jsonl")
+        return orchestrator._decode_cycle_receipt_v2(receipt.read_bytes())
+
+
+class RecoveryAdapterTests(unittest.TestCase):
+    def test_recovery_adapter_fresh_staged_progress_exact_capsules_and_v2_reservations(self):
+        h = RecoveryAdapterHarness(self)
+        before = []
+        h.hooks["journal:claim_settled"] = lambda h: before.append(copy.deepcopy(h.inputs["progress_by_item"]))
+        result = h.run()
+        self.assertEqual(result["terminal_outcome"], "completed", result)
+        self.assertFalse(result["unresolved"])
+        self.assertIsNotNone(result["closure_witness"])
+        self.assertEqual(result["counters"], {"steps": 6, "claims_reserved": 5, "roles_reserved": 5, "observed_completed_roles": 5})
+        self.assertEqual(len(h.factory_calls), 1)
+        self.assertEqual(h.trace.index("guard:entry") < h.trace.index("journal:opened") < h.trace.index("capsule_factory"), True)
+        self.assertEqual(h.trace.index("journal:recovery_ready") < h.trace.index("journal:step_reserved") < h.trace.index("guard:before_step"), True)
+        events = h.history()
+        self.assertEqual(events[0]["recovery_state"], None)
+        self.assertEqual(events[1]["event"], "recovery_ready")
+        identity = events[1]["recovery_state"]["jobs_identity"]
+        self.assertIsNotNone(identity)
+        for index, row in enumerate(events):
+            if row["event"] == "step_reserved":
+                previous = events[index - 1]
+                self.assertEqual(row["counters"]["steps"], previous["counters"]["steps"] + 1)
+                for key in set(orchestrator._CycleJournal._IDENTITY) | {"effects"}:
+                    self.assertEqual(row[key], previous[key])
+                self.assertEqual(events[index + 1]["counters"], row["counters"])
+            if row["recovery_state"] is not None:
+                self.assertEqual(row["recovery_state"]["source_snapshot"], h.snapshot)
+                self.assertEqual(row["recovery_state"]["jobs_identity"], identity)
+        settlements = [row for row in events if row["event"] == "claim_settled"]
+        for index, row in enumerate(settlements):
+            cap = row["recovery_state"]
+            self.assertEqual(len(before[index]["work/123"]["completed_roles"]), index)
+            self.assertEqual(len(cap["progress_by_item"]["work/123"]["completed_roles"]), index + 1)
+            self.assertEqual(cap["settlement"]["result"], h.results[index][1])
+            self.assertEqual(cap["settlement"]["trusted_expectation"]["completed_roles_before"], before[index]["work/123"]["completed_roles"])
+        self.assertEqual(events[-1]["recovery_state"], events[-2]["recovery_state"])
+        self.assertEqual(events[-1]["recovery_state"]["settlement"], settlements[-1]["recovery_state"]["settlement"])
+        self.assertEqual(events[-1]["recovery_state"]["disposition"], {"action": "halt", "reason": "completed", "outcome": "completed"})
+        self.assertEqual(set(result), {"terminal_outcome", "unresolved", "counters", "elapsed_seconds", "closure_witness", "progress_by_item", "failure"})
+
+    def test_recovery_adapter_factory_exact_fields_and_no_live_mutation(self):
+        for key in ("progress_by_item", "done_ids", "cancellation", "disposition", "settlement", "jobs_identity", "source_snapshot", "extra", "live"):
+            with self.subTest(key=key):
+                h = RecoveryAdapterHarness(self)
+                def change(cap):
+                    if key == "live": h.inputs["progress_by_item"]["work/123"]["run_id"] = "mutated"
+                    elif key == "extra": cap["extra"] = None
+                    elif key == "source_snapshot": cap[key]["runtime_head"] = "invalid"
+                    else: cap[key] = {"bad": True}
+                    return cap
+                h.factory_transform = change
+                result = h.run()
+                self.assertEqual(result["failure"], "invalid_result", result)
+                self.assertEqual((h.claim_count, h.worker_count, h.record_count), (0, 0, 0))
+                self.assertEqual([row["event"] for row in h.history()], ["opened", "terminal", "closed"])
+                self.assertTrue(all(row["recovery_state"] is None for row in h.history()))
+                self.assertEqual(result["progress_by_item"], {"work/123": {"run_id": None, "completed_roles": []}})
+                self.assertEqual(h.inputs["progress_by_item"], result["progress_by_item"])
+                self.assertFalse(any(path.name.endswith(".jobs") for path in h.root.rglob("*")))
+
+    def test_recovery_adapter_pre_ready_stop_deadline_and_factory_clock_are_terminal_without_root(self):
+        for mode in ("stop", "deadline", "factory_stop", "factory_deadline", "factory_clock"):
+            with self.subTest(mode=mode):
+                h = RecoveryAdapterHarness(self)
+                if mode == "stop": h.cancelled = True
+                if mode == "deadline": h.now = 130
+                if mode.startswith("factory_"):
+                    def factory_hook(h):
+                        if mode == "factory_stop": h.cancelled = True
+                        elif mode == "factory_deadline": h.now = 130
+                        else: h.now = float("nan")
+                    h.hooks["capsule_factory"] = factory_hook
+                result = h.run()
+                self.assertEqual(result["failure"], "invalid_result" if mode == "factory_clock" else "deadline" if "deadline" in mode else "stop", result)
+                self.assertEqual((h.claim_count, h.worker_count), (0, 0))
+                self.assertNotIn("recovery_ready", [row["event"] for row in h.history()])
+                self.assertTrue(all(row["recovery_state"] is None for row in h.history()))
+
+    def test_recovery_adapter_ack_loss_does_not_install_or_run_next_guard(self):
+        for name in ("recovery_ready", "step_reserved", "claim_settled"):
+            for after in (False, True):
+                with self.subTest(name=name, after=after):
+                    h = RecoveryAdapterHarness(self)
+                    h.fail_event, h.fail_after_event = name, after
+                    result = h.run()
+                    self.assertEqual(result["failure"], "receipt_unknown", result)
+                    self.assertTrue(result["unresolved"]); self.assertIsNone(result["closure_witness"])
+                    self.assertEqual(h.inputs["progress_by_item"]["work/123"]["completed_roles"], [])
+                    events = h.history()
+                    self.assertEqual(events[-1]["event"], name if after else {"recovery_ready": "opened", "step_reserved": "recovery_ready", "claim_settled": "result_acknowledged"}[name])
+                    if name == "step_reserved":
+                        self.assertNotIn("guard:before_step", h.trace)
+                        self.assertEqual(result["counters"]["steps"], 0)
+                    self.assertEqual(h.worker_count, int(name == "claim_settled"))
+                    if name == "claim_settled" and after:
+                        self.assertEqual(events[-1]["recovery_state"]["progress_by_item"]["work/123"]["completed_roles"], ["implementation"])
+
+    def test_recovery_adapter_settlement_installs_before_late_stop_and_keeps_full_terminal(self):
+        for mode in ("late_stop", "late_deadline", "after_worker_stop", "after_worker_drift", "before_step_drift", "no_launch"):
+            with self.subTest(mode=mode):
+                h = RecoveryAdapterHarness(self)
+                if mode.startswith("late_"):
+                    def late(h):
+                        # Runs before the real append; patch is already computed.
+                        if mode == "late_stop": h.cancelled = True
+                        else: h.now = 130
+                    h.hooks["journal:claim_settled"] = late
+                if mode == "after_worker_stop": h.hooks["worker_return"] = lambda h: setattr(h, "cancelled", True)
+                if mode in {"after_worker_drift", "before_step_drift"}:
+                    h.guard_transform = lambda h, point, frame: frame | ({"changed": True, "reason": "input_changed"} if point == ("after_worker" if mode == "after_worker_drift" else "before_step") else {})
+                    if mode == "after_worker_drift":
+                        h.guard_transform = lambda h, point, frame: ({"changed": True, "reason": "input_changed", "head_changed": False, "trusted_expectation": None} if point == "after_worker" else frame)
+                if mode == "no_launch": h.hooks["journal:claimed"] = lambda h: setattr(h, "cancelled", True)
+                result = h.run(); events = h.history()
+                self.assertFalse(result["unresolved"], result)
+                self.assertIsNotNone(result["closure_witness"])
+                cap = events[-1]["recovery_state"]
+                self.assertEqual(cap, events[-2]["recovery_state"])
+                wanted = [] if mode in {"before_step_drift", "no_launch"} else ["implementation"]
+                self.assertEqual(result["progress_by_item"]["work/123"]["completed_roles"], wanted)
+                self.assertEqual(cap["progress_by_item"], result["progress_by_item"])
+                self.assertEqual(cap["disposition"]["action"], "halt")
+                if mode == "no_launch":
+                    self.assertFalse(cap["settlement"]["result"]["evidence"].get("process_invocation_id"))
+                    self.assertEqual(result["counters"]["roles_reserved"], 0)
+                    self.assertEqual(cap["settlement"]["assessment"], {"decision": "stop", "reason": None, "new_completed_roles": []})
+
+    def test_recovery_adapter_healthy_jobs_accessor_works_at_reserved_null_capsule_then_refuses_release(self):
+        h = RecoveryAdapterHarness(self)
+        identities = []
+        def before_step(h):
+            self.assertEqual(h.journal._events[-1]["event"], "step_reserved")
+            self.assertIsNone(h.journal._events[-1]["recovery_state"])
+            identity = h.journal.owned_jobs_identity()
+            identities.append(copy.deepcopy(identity)); identity["inode"] = -1
+            self.assertEqual(h.journal.owned_jobs_identity(), identities[-1])
+        h.hooks["guard:before_step"] = before_step
+        self.assertEqual(h.run()["terminal_outcome"], "completed")
+        self.assertEqual(len(identities), 6)
+        self.assertTrue(all(value == identities[0] for value in identities))
+        with self.assertRaises(ValueError): h.journal.owned_jobs_identity()
+
+
+    def test_recovery_adapter_protocol_completed_requires_every_admitted_done_item(self):
+        complete = sorted(role["role_id"] for role in RESULT_ROLES)
+        for label, kwargs, done in (("ready_false", {}, []), ("partial_false", {"settle": True}, []),
+                                  ("complete_missing_done", {"baseline": complete}, []),
+                                  ("complete_baseline", {"baseline": complete}, ["work/123"]),
+                                  ("complete_settled", {"settle": True, "completed": complete}, ["work/123"])):
+            with self.subTest(label=label):
+                events = recovery_protocol_history(**kwargs)
+                cap = copy.deepcopy(events[-1]["recovery_state"])
+                cap.update(done_ids=done, disposition={"action": "halt", "reason": "completed", "outcome": "completed"})
+                terminal = recovery_protocol_append(events, "terminal", controller_reason="completed", terminal_outcome="completed", recovery_state=cap)
+                for closed in (False, True):
+                    if closed: recovery_protocol_append(events, "closed", elapsed_seconds=terminal["elapsed_seconds"], recovery_state=copy.deepcopy(cap))
+                    raw = b"".join(orchestrator._CycleJournal._line(row) for row in events)
+                    if done:
+                        self.assertEqual(orchestrator._validate_recovery_candidate(raw,
+                            boot_id=events[0]["origin"]["boot_id"], monotonic=120)["status"], "report_only")
+                    else:
+                        with self.assertRaisesRegex(ValueError, "completed terminal lacks every admitted done item"):
+                            orchestrator._decode_cycle_receipt_v2(raw)
+
+    def test_recovery_adapter_trust_false_completed_history_refuses_before_any_role_or_provider(self):
+        from unittest.mock import patch
+        for stages in (0, 1):
+            with self.subTest(stages=stages):
+                helper = RecoveryTrustTests(); self.addCleanup(helper.doCleanups)
+                f, journal, live = helper.fixture(stages=stages)
+                path = f.jobs.parent / (f.frozen["cycle_id"] + ".jsonl")
+                events = copy.deepcopy(journal._events)
+                cap = copy.deepcopy(events[-1]["recovery_state"])
+                cap["disposition"] = {"action": "halt", "reason": "completed", "outcome": "completed"}
+                terminal = recovery_protocol_append(events, "terminal", controller_reason="completed", terminal_outcome="completed", recovery_state=cap)
+                recovery_protocol_append(events, "closed", elapsed_seconds=terminal["elapsed_seconds"], recovery_state=copy.deepcopy(cap))
+                journal.release(); path.write_bytes(b"".join(orchestrator._CycleJournal._line(row) for row in events))
+                raw = path.read_bytes()
+                with patch.object(orchestrator.atlas_work_items.AtlasWorkItemOperationProvider, "ready_operations", side_effect=AssertionError("no provider")), \
+                     patch.object(orchestrator.atlas_work_items.LocalCommandOperationWorker, "run", side_effect=AssertionError("no role")):
+                    with self.assertRaisesRegex(ValueError, "completed terminal lacks every admitted done item"):
+                        orchestrator._RecoverableCycleJournal.acquire_for_recovery(str(f.queue), f.frozen["cycle_id"])
+                self.assertEqual(path.read_bytes(), raw)
+                self.assertIsNone(live["source_snapshot"]); self.assertEqual(live["progress_by_item"], {})
+
+    def prepared_seed(self, *, stages=2, second=False, baseline_complete=False, acknowledge=True):
+        helper = RecoveryTrustTests(); self.addCleanup(helper.doCleanups)
+        f, journal, live = helper.fixture(stages=stages, second=second, baseline_complete=baseline_complete)
+        cancellation = helper.Cancellation()
+        validated = helper.validate(f, journal, live, cancellation=cancellation)
+        self.assertEqual(validated["status"], "continuation_candidate", validated)
+        seed = validated["seed"]
+        if acknowledge:
+            journal.acknowledge_recovery(seed.admission_patch(elapsed_seconds=21), expected_prefix_sha256=validated["observation"]["prefix_sha256"])
+            restored = orchestrator._recovery_seed_state(seed, journal=journal)
+            # R4b owns this exact-copy installation after acknowledgment.
+            live.update(copy.deepcopy(restored["frozen"]))
+            inputs = {key: copy.deepcopy(restored[key]) for key in ("queue_path", "pins_path", "pins_raw_sha256", "cycle_id", "limits", "admitted_item_ids")}
+            inputs.update(entry_monotonic=restored["origin"]["entry_monotonic"], progress_by_item=live["progress_by_item"])
+        else:
+            restored = orchestrator._cycle_guard_json(seed._payload)
+            inputs = {key: copy.deepcopy(restored[key]) for key in ("queue_path", "pins_path", "pins_raw_sha256", "cycle_id", "limits", "admitted_item_ids")}
+            inputs.update(entry_monotonic=restored["origin"]["entry_monotonic"], progress_by_item=copy.deepcopy(restored["frozen"]["progress_by_item"]))
+        return f, journal, live, seed, restored, inputs, cancellation
+
+    def test_recovery_adapter_resumed_seed_restores_all_state_before_guard_and_continues_without_entry(self):
+        f, journal, live, seed, restored, inputs, cancellation = self.prepared_seed()
+        f.frozen = live
+        guards, workers, reserved = [], [], []
+        old_tail = copy.deepcopy(restored["tail_patch"])
+        append = journal._append
+        def appended(row, **kwargs):
+            if row["event"] == "step_reserved": reserved.append(copy.deepcopy(row))
+            return append(row, **kwargs)
+        journal._append = appended
+        def guard(point, operation):
+            self.assertNotEqual(point, "entry")
+            if not guards:
+                self.assertEqual(journal._events[-1]["event"], "step_reserved")
+                row = journal._events[-1]
+                self.assertEqual(row["counters"], restored["counters"] | {"steps": restored["counters"]["steps"] + 1})
+                for key in set(orchestrator._CycleJournal._IDENTITY) | {"effects"}: self.assertEqual(row[key], old_tail[key])
+                self.assertEqual(live["progress_by_item"], restored["capsule"]["progress_by_item"])
+            guards.append(point)
+            return orchestrator._observe_cycle_inputs(f.pins, live, point, operation)
+        class Worker:
+            def run(inner, held, path, *, cancel_event):
+                self.assertFalse(cancel_event.is_set())
+                completed = live["progress_by_item"][held.source_id]["completed_roles"]
+                role = len(completed); invocation = format(100 + role, "032x")
+                workers.append((held.source_id, role))
+                returned = f.stage(held, role, invocation=invocation)
+                job = f.jobs / ("atlas-work-item-" + orchestrator.atlas_work_items.safe_id(held.source_id) + "-" + invocation)
+                returned.evidence.update(job_dir=str(job), operation_path=str(job / "operation.json"), output_path=str(job / "worker-output.txt"))
+                f.reload()
+                item = next(row for row in f.payload["work_items"] if row["id"] == held.source_id)
+                command = [str(f.runtime / "templates/local-automation-runtime/atlas-agent-role-runner"), "--command-config", str(f.config), "--max-roles", "1"]
+                item["process_uncertainty"] = {"status": "unresolved", "invocation_id": invocation, "job_dir": str(job),
+                    "command_sha256": hashlib.sha256(json.dumps(command).encode()).hexdigest(), "started_at": "2026-10-16T00:00:00Z"}
+                f.write_queue()
+                return returned
+        def factory(allowance):
+            self.assertEqual(allowance, 1)
+            return Worker()
+        def forbidden(**kwargs): raise AssertionError("resumed mode must not invoke capsule factory")
+        result = orchestrator._run_bounded_cycle(inputs, provider=f.provider, worker_factory=factory, monotonic=lambda: 122,
+            cancellation=cancellation, journal=journal, guard=guard, recovery_seed=seed, recovery_capsule_factory=forbidden)
+        self.assertEqual(result["terminal_outcome"], "completed", result)
+        self.assertFalse(result["unresolved"]); self.assertIsNotNone(result["closure_witness"])
+        self.assertEqual(workers, [(f.source_id, 2), (f.source_id, 3), (f.source_id, 4)])
+        self.assertEqual(result["counters"], {"steps": 6, "claims_reserved": 5, "roles_reserved": 5, "observed_completed_roles": 5})
+        self.assertEqual(result["elapsed_seconds"], 22)
+        self.assertTrue(seed._consumed)
+        self.assertEqual([row["event"] for row in journal._events].count("opened"), 1)
+        self.assertEqual([row["event"] for row in journal._events].count("recovery_ready"), 1)
+        self.assertEqual(journal._events[-1]["recovery_state"], journal._events[-2]["recovery_state"])
+        self.assertEqual(journal._events[-1]["recovery_state"]["source_snapshot"], restored["capsule"]["source_snapshot"])
+        self.assertEqual(result["progress_by_item"][f.source_id]["run_id"], restored["capsule"]["progress_by_item"][f.source_id]["run_id"])
+
+    def test_recovery_adapter_resumed_stop_deadline_backward_clock_preserve_spent_state_and_old_identity(self):
+        for mode in ("stop", "deadline", "backward", "nan", "inspection"):
+            with self.subTest(mode=mode):
+                f, journal, live, seed, restored, inputs, cancellation = self.prepared_seed()
+                if mode == "stop": cancellation.stopped = True
+                if mode == "inspection": cancellation.error = OSError("stop failure")
+                now = {"deadline": 160, "backward": 120, "nan": float("nan")}.get(mode, 122)
+                def forbidden(*args, **kwargs): raise AssertionError("stopped recovered cycle must not observe source or launch")
+                result = orchestrator._run_bounded_cycle(inputs, provider=f.provider, worker_factory=forbidden,
+                    monotonic=lambda: now, cancellation=cancellation, journal=journal, guard=forbidden, recovery_seed=seed)
+                self.assertFalse(result["unresolved"], result)
+                self.assertEqual(result["counters"], restored["counters"])
+                self.assertEqual(result["progress_by_item"], restored["capsule"]["progress_by_item"])
+                terminal = journal._events[-2]
+                for key in set(orchestrator._CycleJournal._IDENTITY) | {"effects"}: self.assertEqual(terminal[key], restored["tail_patch"][key])
+                self.assertEqual(terminal["recovery_state"]["settlement"], restored["capsule"]["settlement"])
+                self.assertGreaterEqual(result["elapsed_seconds"], 21)
+                self.assertEqual(result["failure"], {"stop": "stop", "deadline": "deadline", "backward": "invalid_result", "nan": "invalid_result", "inspection": "stop_inspection_error"}[mode])
+
+    def test_recovery_adapter_requires_ack_and_exact_installed_inputs_before_consuming_or_appending(self):
+        for mode in ("unacknowledged", "progress", "anchor", "foreign"):
+            with self.subTest(mode=mode):
+                f, journal, live, seed, restored, inputs, cancellation = self.prepared_seed(acknowledge=mode != "unacknowledged")
+                raw = journal._raw
+                if mode == "progress": inputs["progress_by_item"][f.source_id]["completed_roles"].append("invented")
+                if mode == "anchor": inputs["entry_monotonic"] = 0
+                if mode == "foreign": seed = object()
+                def forbidden(*args, **kwargs): raise AssertionError("no source, provider or worker call")
+                with self.assertRaises(ValueError):
+                    orchestrator._run_bounded_cycle(inputs, provider=f.provider, worker_factory=forbidden, monotonic=lambda: 122,
+                        cancellation=cancellation, journal=journal, guard=forbidden, recovery_seed=seed)
+                self.assertEqual(journal._raw, raw)
+                if type(seed) is orchestrator._CycleRecoverySeed: self.assertFalse(seed._consumed)
+
+    def test_recovery_adapter_factory_snapshot_is_copied_once_and_later_capsules_do_not_repin(self):
+        h = RecoveryAdapterHarness(self)
+        returned = []
+        def retain(cap): returned.append(cap); return cap
+        h.factory_transform = retain
+        original = copy.deepcopy(h.snapshot)
+        def mutate_external(h):
+            returned[0]["source_snapshot"]["runtime_head"] = "e" * 40
+            returned[0]["progress_by_item"]["work/123"]["run_id"] = "foreign"
+            h.snapshot["runtime_head"] = "f" * 40
+        h.hooks["guard:before_step"] = mutate_external
+        result = h.run()
+        self.assertEqual(result["terminal_outcome"], "completed", result)
+        self.assertEqual(len(h.factory_calls), 1)
+        for row in h.history():
+            if row["recovery_state"] is not None:
+                self.assertEqual(row["recovery_state"]["source_snapshot"], original)
+                self.assertNotEqual(row["recovery_state"]["progress_by_item"]["work/123"]["run_id"], "foreign")
+
+    def test_recovery_adapter_uncertain_effects_keep_only_last_accepted_capsule_and_never_close(self):
+        for mode in ("worker_error", "result_error", "unresolved_marker", "roles_exceed_allowance", "factory_error"):
+            with self.subTest(mode=mode):
+                h = RecoveryAdapterHarness(self)
+                if mode in {"worker_error", "result_error", "factory_error"}:
+                    def fail(h): raise OSError("synthetic effect failure")
+                    h.hooks[{"worker_error": "worker", "result_error": "record", "factory_error": "factory"}[mode]] = fail
+                if mode == "unresolved_marker":
+                    h.hooks["record_applied"] = lambda h: h.rows["work/123"]["process_uncertainty"].update(status="unresolved")
+                if mode == "roles_exceed_allowance":
+                    def excess(h, raw, token):
+                        changed, _ = result_assessment_fixture(["implementation", "test-runner"], ["implementation", "test-runner"])
+                        changed["evidence"]["team_run"]["run_id"] = raw["evidence"]["team_run"]["run_id"]
+                        return changed
+                    h.worker_transform = excess
+                result = h.run(); events = h.history()
+                if mode == "factory_error":
+                    self.assertFalse(result["unresolved"], result)
+                    self.assertEqual(result["failure"], "invalid_result")
+                    self.assertEqual(events[-1]["event"], "closed")
+                    self.assertEqual(events[-1]["recovery_state"]["settlement"]["assessment"]["new_completed_roles"], [])
+                else:
+                    self.assertTrue(result["unresolved"], result)
+                    self.assertIsNone(result["closure_witness"])
+                    self.assertEqual(events[-1]["event"], "terminal")
+                    self.assertIsNone(events[-1]["recovery_state"]["settlement"])
+                self.assertEqual(result["progress_by_item"]["work/123"]["completed_roles"], [])
+                self.assertEqual(events[-1]["recovery_state"]["progress_by_item"], result["progress_by_item"])
+
+    def test_recovery_adapter_resumed_complete_baseline_skips_claim_and_keeps_zero_role_charge(self):
+        f, journal, live, seed, restored, inputs, cancellation = self.prepared_seed(stages=0, baseline_complete=True)
+        counts = restored["counters"]
+        self.assertEqual(counts, dict.fromkeys(("steps", "claims_reserved", "roles_reserved", "observed_completed_roles"), 0))
+        calls = []
+        def guard(point, operation):
+            self.assertNotEqual(point, "entry"); calls.append(point)
+            return orchestrator._observe_cycle_inputs(f.pins, live, point, operation)
+        def forbidden(*args, **kwargs): raise AssertionError("complete baseline must never claim/launch/record")
+        from unittest.mock import patch
+        with patch.object(f.provider, "claim", side_effect=forbidden), patch.object(f.provider, "record_result", side_effect=forbidden):
+            result = orchestrator._run_bounded_cycle(inputs, provider=f.provider, worker_factory=forbidden,
+                monotonic=lambda: 122, cancellation=cancellation, journal=journal, guard=guard, recovery_seed=seed)
+        self.assertEqual(result["terminal_outcome"], "completed", result)
+        self.assertFalse(result["unresolved"])
+        self.assertEqual(result["counters"], counts | {"steps": 1})
+        self.assertEqual(journal._events[-1]["recovery_state"]["done_ids"], [f.source_id])
+        self.assertIsNone(journal._events[-1]["recovery_state"]["settlement"])
+        self.assertEqual(result["progress_by_item"], restored["capsule"]["progress_by_item"])
+
+    def test_recovery_adapter_owned_jobs_accessor_refuses_replacement_and_poisoned_owner(self):
+        for mode in ("replaced", "poisoned"):
+            with self.subTest(mode=mode):
+                h = RecoveryAdapterHarness(self)
+                def before_step(h):
+                    identity = h.journal.owned_jobs_identity()
+                    jobs = h.root / ".atlas-supervisor" / hashlib.sha256(h.inputs["queue_path"].encode()).hexdigest() / (h.inputs["cycle_id"] + ".jobs")
+                    if mode == "replaced":
+                        jobs.rename(jobs.with_suffix(".moved")); jobs.mkdir()
+                    else: h.journal._poisoned = True
+                    with self.assertRaises(ValueError): h.journal.owned_jobs_identity()
+                    self.assertGreater(identity["inode"], 0)
+                h.hooks["guard:before_step"] = before_step
+                result = h.run()
+                self.assertEqual(result["failure"], "receipt_unknown", result)
+                self.assertTrue(result["unresolved"])
+                self.assertEqual(h.worker_count, 0)
+
+
+class RecoveryCliTests(unittest.TestCase):
+    """Cold CLI composition with real finite role subprocesses, in one test host."""
+    def fixture(self):
+        helper = BoundedCliTests(); self.addCleanup(helper.doCleanups)
+        return helper, helper.fixture()
+
+    def argv(self, helper, f, *, cycle=None, **changes):
+        return helper.argv(f, **changes) + ["--atlas-recoverable"] + (["--atlas-resume-cycle=" + cycle] if cycle else [])
+
+    def clock(self, value):
+        from types import SimpleNamespace
+        return SimpleNamespace(monotonic=value if callable(value) else lambda: value)
+
+    def receipt(self, f):
+        receipts = list((f.root / ".atlas-supervisor").rglob("*.jsonl"))
+        self.assertEqual(len(receipts), 1)
+        return receipts[0]
+
+    def cold(self, *, stages=1, frontier="claim_settled"):
+        from unittest.mock import patch
+        helper, f = self.fixture()
+        actual, seen = orchestrator._RecoverableCycleJournal._append, []
+        def interrupt(journal, row, **kwargs):
+            actual(journal, row, **kwargs)
+            if row["event"] == frontier:
+                seen.append(row["event"])
+                if len(seen) == stages:
+                    raise SystemExit(73)  # Simulates abrupt loss before volatile install.
+        with patch.object(orchestrator._RecoverableCycleJournal, "_append", interrupt):
+            (code, result, error), _, launches, _ = helper.run_fixture(f, argv=self.argv(helper, f), time=self.clock(100))
+        self.assertEqual(code, 73, (result, error))
+        self.assertIsNone(result)
+        receipt = self.receipt(f)
+        events = orchestrator._decode_cycle_receipt_v2(receipt.read_bytes())
+        self.assertEqual(events[-1]["event"], frontier)
+        return helper, f, receipt, events, launches
+
+    def test_recovery_cli_fresh_five_roles_exact_factory_and_jobs_order(self):
+        helper, f = self.fixture(); calls = []
+        original = orchestrator._bounded_cli_jobs
+        def jobs(root, identity=None):
+            self.assertIsNotNone(identity, "v2 must verify journal-owned root, never mkdir twice")
+            receipt = next(root.parent.glob("*.jsonl"))
+            events = orchestrator._decode_cycle_receipt_v2(receipt.read_bytes())
+            calls.append(events[-1]["event"])
+            self.assertEqual((root.stat().st_dev, root.stat().st_ino), identity)
+            return original(root, identity)
+        (code, result, error), factories, launches, _ = helper.run_fixture(f,
+            argv=self.argv(helper, f), time=self.clock(100), _bounded_cli_jobs=jobs)
+        self.assertEqual(code, 0, (result, error))
+        self.assertEqual(result["terminal_outcome"], "completed")
+        self.assertEqual(len(launches), 5); self.assertEqual(len(factories), 5)
+        self.assertIn("step_reserved", calls)
+        events = orchestrator._decode_cycle_receipt_v2(self.receipt(f).read_bytes())
+        self.assertEqual(events[0]["origin"], {"boot_id": orchestrator._bounded_cli_boot_id(), "entry_monotonic": 100,
+            "pins_path": str(f.pins_path)})
+        self.assertEqual(events[1]["event"], "recovery_ready")
+        self.assertEqual(events[-1]["event"], "closed")
+        self.assertEqual(events[-1]["recovery_state"], events[-2]["recovery_state"])
+        self.assertEqual(result["recovery"]["status"], "new_cycle")
+        self.assertEqual(result["recovery"]["frontier"], "closed")
+        self.assertEqual(result["recovery"]["prefix_sha256"], hashlib.sha256(self.receipt(f).read_bytes()).hexdigest())
+        self.assertEqual(result["recovery"]["evidence_source"], "controller_memory_after_release")
+        self.assertFalse(result["recovery"]["validated"])
+        self.assertFalse(result["recovery"]["local_recovery_admitted"])
+        self.assertEqual(result["counters"], {"steps": 6, "claims_reserved": 5, "roles_reserved": 5, "observed_completed_roles": 5})
+        expected = [str(f.runtime / "templates/local-automation-runtime/atlas-agent-role-runner"), "--command-config", str(f.config), "--max-roles", "1"]
+        self.assertTrue(all(command == expected for command, kwargs in factories))
+
+    def test_recovery_cli_cold_settlement_resume_then_terminal_observation_changes_no_bytes(self):
+        from unittest.mock import patch
+        helper, f, receipt, first, launches_a = self.cold(stages=2)
+        cycle, epoch_a = first[-1]["cycle_id"], first[-1]["controller_epoch"]
+        run_a = first[-1]["recovery_state"]["progress_by_item"][f.source_id]["run_id"]
+        raw_a = receipt.read_bytes()
+        (code, result, error), factories, launches_b, _ = helper.run_fixture(f,
+            argv=self.argv(helper, f, cycle=cycle), time=self.clock(110))
+        self.assertEqual(code, 0, (result, error))
+        self.assertEqual(result["terminal_outcome"], "completed")
+        self.assertEqual(len(launches_a), 2); self.assertEqual(len(launches_b), 3)
+        self.assertEqual(len(factories), 3)
+        self.assertEqual(result["progress_by_item"][f.source_id]["run_id"], run_a)
+        self.assertEqual(result["counters"], {"steps": 6, "claims_reserved": 5, "roles_reserved": 5, "observed_completed_roles": 5})
+        self.assertEqual(result["elapsed_seconds"], 10)
+        self.assertTrue(result["recovery"]["local_recovery_admitted"])
+        self.assertEqual(result["recovery"]["old_tail_acknowledgment"], "unknown")
+        events = orchestrator._decode_cycle_receipt_v2(receipt.read_bytes())
+        admission = events[len(first)]
+        self.assertEqual(admission["event"], "recovery_admitted")
+        self.assertNotEqual(admission["controller_epoch"], epoch_a)
+        self.assertIsNone(admission["prior_event_acknowledged"])
+        self.assertEqual(admission["old_tail_acknowledgment"], "unknown")
+        self.assertEqual(admission["revalidated_prefix_sha256"], hashlib.sha256(raw_a).hexdigest())
+        self.assertEqual(admission["counters"], first[-1]["counters"])
+        f.reload()
+        before = {path: path.read_bytes() for path in [receipt, f.queue, *Path(f.item["result"]["evidence"]["job_dir"]).rglob("*")] if path.is_file()}
+        def forbidden(*args, **kwargs): raise AssertionError("terminal observation must not enter adapter or mutate provider")
+        with patch.object(orchestrator, "_run_bounded_cycle", side_effect=forbidden), \
+             patch.object(orchestrator.atlas_work_items.AtlasWorkItemOperationProvider, "claim", side_effect=forbidden), \
+             patch.object(orchestrator.atlas_work_items.AtlasWorkItemOperationProvider, "record_result", side_effect=forbidden):
+            (code, observed, error), factories, launches_c, _ = helper.run_fixture(f,
+                argv=self.argv(helper, f, cycle=cycle), time=self.clock(115))
+        self.assertEqual(code, 0, (observed, error))
+        self.assertEqual(observed["recovery"]["status"], "report_only")
+        self.assertTrue(observed["recovery"]["validated"])
+        self.assertEqual(observed["terminal_outcome"], "completed")
+        self.assertIsNone(observed["closure_witness"])
+        self.assertEqual(observed["counters"], result["counters"])
+        self.assertFalse(factories); self.assertFalse(launches_c)
+        self.assertEqual(before, {path: path.read_bytes() for path in before})
+        self.assertEqual(observed["recovery"]["evidence_source"], "held_existing_history")
+        json.dumps(observed, allow_nan=False)
+
+    def test_recovery_cli_option_spelling_mode_duplicates_defaults_and_domains_refuse_before_reads(self):
+        from unittest.mock import patch
+        helper, f = self.fixture(); base = self.argv(helper, f)
+        cases = [["--once", "--atlas-recoverable"], ["--once", "--atlas-resume-cycle=" + "a" * 32],
+            [option for option in base if option != "--atlas-recoverable"] + ["--atlas-resume-cycle=" + "a" * 32]]
+        cases += [base[:index] + base[index + 1:] for index in range(len(base) - 1)]
+        cases += [base + [option] for option in ("--atlas-recoverable", "--atlas-max-steps=8", "--daemon", "--limit=20", "--max-items=3",
+            "--atlas-reco", "--atlas-resume-cyc=" + "a" * 32, "--atlas-resume-cycle=A" + "a" * 31,
+            "--atlas-resume-cycle=bad", "--atlas-resume-cycle=", "--atlas-work-item-command=", "--publish", "--dry-run")]
+        cases += [base + ["--atlas-resume-cycle=" + "a" * 32, "--atlas-resume-cycle=" + "a" * 32]]
+        with patch.object(orchestrator, "_cycle_guard_read", side_effect=AssertionError("must refuse before reads")), \
+             patch.object(orchestrator._RecoverableCycleJournal, "acquire_for_recovery", side_effect=AssertionError("must refuse before acquisition")), \
+             patch.object(orchestrator, "process_once", side_effect=AssertionError("legacy forbidden")):
+            for argv in cases:
+                with self.subTest(argv=argv): self.assertEqual(helper.invoke(argv)[0], 2)
+        with patch.object(orchestrator, "process_once", return_value=0) as ordinary:
+            self.assertEqual(helper.invoke(["--once"])[0], 0); ordinary.assert_called_once()
+
+    def test_recovery_cli_equal_byte_pins_copy_refuses_before_read_and_limits_bind_before_pins(self):
+        from unittest.mock import patch
+        helper, f, receipt, events, _ = self.cold()
+        original = orchestrator._cycle_guard_read
+        alternate = f.root / "equal-pins.json"; alternate.write_bytes(f.pins_path.read_bytes())
+        before = {p: p.read_bytes() for p in (receipt, f.queue, f.pins_path, alternate)}
+        for changes in ({"atlas-cycle-pins": str(alternate)}, {"atlas-max-steps": 9}, {"atlas-worker-timeout-seconds": 11},
+                        {"atlas-stop-file": str(f.root / "alternate-stop")}, {"atlas-worker-termination-grace-seconds": 0.3}):
+            def read(path):
+                self.assertNotIn(str(path), {str(f.pins_path), str(alternate)}, "must compare path/limits before any pins read")
+                return original(path)
+            with self.subTest(changes=changes), patch.object(orchestrator, "_cycle_guard_read", read):
+                (code, result, error), factories, launches, _ = helper.run_fixture(f,
+                    argv=self.argv(helper, f, cycle=events[-1]["cycle_id"], **changes), time=self.clock(110))
+            self.assertEqual(code, 2, (result, error))
+            self.assertEqual(result["recovery"]["status"], "reconciliation_required")
+            self.assertFalse(result["recovery"]["validated"])
+            self.assertIsNone(result["closure_witness"])
+            self.assertFalse(factories); self.assertFalse(launches)
+        self.assertEqual(before, {p: p.read_bytes() for p in before})
+
+    def test_recovery_cli_source_config_selectors_admission_and_result_disagreement_refuse_unchanged(self):
+        for mode in ("pins_bytes", "config_bytes", "config_option", "selector", "source", "outside", "head", "result", "marker", "routing"):
+            with self.subTest(mode=mode):
+                helper, f, receipt, events, _ = self.cold()
+                argv = self.argv(helper, f, cycle=events[-1]["cycle_id"])
+                if mode == "pins_bytes": f.pins_path.write_bytes(f.pins_path.read_bytes() + b"\n")
+                if mode == "config_bytes": f.config.write_text('{"commands":{"default":["altered"]}}')
+                if mode == "config_option": argv = self.argv(helper, f, cycle=events[-1]["cycle_id"], **{"atlas-role-command-config": str(f.root / "other-config.json")})
+                if mode == "selector": argv += ["--team-templates=" + str(f.root)]
+                if mode == "source": f.plan.write_text("changed plan")
+                if mode == "outside": (f.execution / "outside.txt").write_text("outside scope")
+                if mode == "head": f.commit(f.execution) if f.git(f.execution, "status", "--porcelain").strip() else f.git(f.execution, "commit", "--allow-empty", "-qm", "new HEAD")
+                if mode in {"result", "marker", "routing"}:
+                    f.reload()
+                    if mode == "result": f.item["result"]["summary"] = "altered result"
+                    elif mode == "marker": f.item["process_uncertainty"]["status"] = "unresolved"
+                    else: f.item["metadata"].pop("local_execution_v1")
+                    f.write_queue()
+                before = {p: p.read_bytes() for p in (receipt, f.queue)}
+                (code, result, error), factories, launches, _ = helper.run_fixture(f, argv=argv, time=self.clock(110))
+                self.assertEqual(code, 2, (result, error))
+                self.assertEqual(result["recovery"]["status"], "reconciliation_required", result)
+                self.assertIsNone(result["closure_witness"]); self.assertFalse(factories); self.assertFalse(launches)
+                self.assertEqual(before, {p: p.read_bytes() for p in before})
+                json.dumps(result, allow_nan=False)
+
+    def test_recovery_cli_current_stop_deadline_boot_and_clock_have_no_admission_or_budget_refund(self):
+        from unittest.mock import patch
+        for mode in ("stop", "deadline", "boot", "backward", "nan_after_entry", "inspection", "late_stop", "late_deadline"):
+            with self.subTest(mode=mode):
+                helper, f, receipt, events, _ = self.cold(stages=1, frontier="recovery_ready")
+                before = {p: p.read_bytes() for p in (receipt, f.queue)}
+                if mode == "stop": (f.root / "stop").touch()
+                clock_value = {"deadline": 220, "backward": 99}.get(mode, 110)
+                now = [clock_value]; calls = [0]
+                def clock():
+                    calls[0] += 1
+                    return float("nan") if mode == "nan_after_entry" and calls[0] > 1 else now[0]
+                actual = orchestrator._admit_cycle_recovery
+                def admit(*args, **kwargs):
+                    admitted = actual(*args, **kwargs)
+                    if mode == "late_stop": (f.root / "stop").touch()
+                    if mode == "late_deadline": now[0] = 220
+                    return admitted
+                kwargs = {"time": self.clock(clock), "_admit_cycle_recovery": admit}
+                if mode == "boot": kwargs["_bounded_cli_boot_id"] = lambda: "87654321-1234-1234-1234-123456789abc"
+                def inspection(token): raise PermissionError("cannot inspect stop parent")
+                with patch.object(orchestrator._BoundedCliCancellation, "is_set", inspection) if mode == "inspection" else patch.object(orchestrator, "_bounded_cli_boot_id", kwargs.pop("_bounded_cli_boot_id", orchestrator._bounded_cli_boot_id)):
+                    (code, result, error), factories, launches, _ = helper.run_fixture(f,
+                        argv=self.argv(helper, f, cycle=events[-1]["cycle_id"]), **kwargs)
+                report_only = mode in {"stop", "deadline", "inspection", "late_stop", "late_deadline"}
+                self.assertEqual(code, 0 if report_only else 2, (result, error))
+                self.assertEqual(result["recovery"]["status"], "report_only" if report_only else "reconciliation_required")
+                self.assertEqual(result["counters"], events[-1]["counters"])
+                self.assertIsNone(result["closure_witness"])
+                self.assertFalse(factories); self.assertFalse(launches)
+                self.assertEqual(before, {p: p.read_bytes() for p in before})
+                json.dumps(result, allow_nan=False)
+
+    def test_recovery_cli_missing_v1_sibling_torn_and_unsafe_tail_never_fall_back_or_create_cycle(self):
+        from unittest.mock import patch
+        for mode in ("missing", "v1", "sibling", "torn", "step_reserved", "step_started", "claim_intent", "claimed", "worker_returned", "result_intent", "result_acknowledged"):
+            with self.subTest(mode=mode):
+                if mode == "missing":
+                    helper, f = self.fixture(); cycle = "a" * 32
+                    before_names = sorted(str(p) for p in f.root.rglob("*"))
+                    before = {f.queue: f.queue.read_bytes()}
+                elif mode == "v1":
+                    helper, f = self.fixture()
+                    (code, _, error), _, _, _ = helper.run_fixture(f, time=self.clock(100))
+                    self.assertEqual(code, 0, error)
+                    receipt = self.receipt(f); cycle = receipt.stem
+                    before = {receipt: receipt.read_bytes(), f.queue: f.queue.read_bytes()}
+                else:
+                    helper, f, receipt, events, _ = self.cold(frontier=mode if mode not in {"sibling", "torn"} else "claim_settled")
+                    cycle = events[-1]["cycle_id"]
+                    if mode == "sibling": (receipt.parent / ("f" * 32 + ".jsonl")).write_bytes(receipt.read_bytes())
+                    if mode == "torn": receipt.write_bytes(receipt.read_bytes() + b'{"torn":')
+                    before = {p: p.read_bytes() for p in [f.queue, *receipt.parent.glob("*.jsonl")]}
+                def forbidden(*args, **kwargs): raise AssertionError("refused history must not enter adapter")
+                with patch.object(orchestrator, "_run_bounded_cycle", side_effect=forbidden):
+                    (code, result, error), factories, launches, _ = helper.run_fixture(f,
+                        argv=self.argv(helper, f, cycle=cycle), time=self.clock(110))
+                self.assertEqual(code, 2, (result, error))
+                self.assertEqual(result["recovery"]["status"], "reconciliation_required")
+                self.assertIsNone(result["closure_witness"]); self.assertFalse(factories); self.assertFalse(launches)
+                self.assertEqual(before, {p: p.read_bytes() for p in before})
+                if mode == "missing":
+                    self.assertEqual(before_names, sorted(str(p) for p in f.root.rglob("*")))
+                    self.assertIsNone(result["counters"], "unknown receipt counters cannot be fabricated as fresh zero")
+
+    def test_recovery_cli_fresh_preflight_charges_original_entry_and_requires_current_boot_and_routing(self):
+        for mode in ("deadline", "boot_error", "routing"):
+            with self.subTest(mode=mode):
+                helper, f = self.fixture(); now = [100]
+                actual = orchestrator._cycle_guard_read
+                def read(path):
+                    if mode == "deadline": now[0] += 200
+                    return actual(path)
+                def boot_error(): raise OSError("boot identity unavailable")
+                if mode == "routing": f.item["metadata"].pop("local_execution_v1"); f.write_queue(); f.repin()
+                kwargs = {"time": self.clock(lambda: now[0]), "_cycle_guard_read": read}
+                if mode == "boot_error": kwargs["_bounded_cli_boot_id"] = boot_error
+                (code, result, error), factories, launches, _ = helper.run_fixture(f, argv=self.argv(helper, f), **kwargs)
+                self.assertFalse(factories); self.assertFalse(launches)
+                if mode == "deadline":
+                    self.assertEqual(code, 0, (result, error)); self.assertEqual(result["failure"], "deadline")
+                    self.assertGreaterEqual(result["elapsed_seconds"], 200)
+                    events = orchestrator._decode_cycle_receipt_v2(self.receipt(f).read_bytes())
+                    self.assertEqual(events[0]["origin"]["entry_monotonic"], 100)
+                    self.assertNotIn("recovery_ready", [row["event"] for row in events])
+                    self.assertFalse(list(self.receipt(f).parent.glob("*.jobs")))
+                else:
+                    self.assertEqual(code, 2, (result, error))
+                    self.assertFalse(list(f.root.rglob("*.jobs")))
+
+    def test_recovery_cli_all_original_limits_and_saved_admission_bind_and_release_on_refusal(self):
+        helper, f, receipt, events, _ = self.cold(frontier="recovery_ready")
+        changes = {"atlas-max-steps": 9, "atlas-max-claims": 9, "atlas-max-roles": 9, "atlas-role-max": 2,
+            "atlas-cycle-seconds": 121, "atlas-worker-timeout-seconds": 11, "atlas-worker-termination-grace-seconds": 0.3,
+            "atlas-stop-file": str(f.root / "different-stop")}
+        before = {receipt: receipt.read_bytes(), f.queue: f.queue.read_bytes()}
+        for name, value in changes.items():
+            with self.subTest(name=name):
+                (code, result, error), _, launches, _ = helper.run_fixture(f,
+                    argv=self.argv(helper, f, cycle=events[-1]["cycle_id"], **{name: value}), time=self.clock(110))
+                self.assertEqual(code, 2, (result, error)); self.assertFalse(launches)
+                self.assertIn("limits differ", result["failure"])
+                owner = orchestrator._RecoverableCycleJournal.acquire_for_recovery(str(f.queue), events[-1]["cycle_id"])
+                owner.release()
+        self.assertEqual(before, {p: p.read_bytes() for p in before})
+
+    def test_recovery_cli_restores_signal_handlers_after_resume_and_read_only_refusal(self):
+        import signal
+        original = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        helper, f, receipt, events, _ = self.cold(frontier="recovery_ready")
+        for bad in (True, False, False):
+            argv = self.argv(helper, f, cycle=events[-1]["cycle_id"], **({"atlas-max-steps": 9} if bad else {}))
+            (code, result, error), _, _, _ = helper.run_fixture(f, argv=argv, time=self.clock(110))
+            self.assertEqual(code, 2 if bad else 0, (result, error))
+            self.assertEqual({sig: signal.getsignal(sig) for sig in original}, original)
+
+    def test_recovery_cli_release_error_still_restores_signals_and_releases_all_custody(self):
+        from unittest.mock import patch
+        import signal
+        helper, f, receipt, events, _ = self.cold(frontier="recovery_ready")
+        (f.root / "stop").touch()
+        raw = receipt.read_bytes()
+        handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+        actual = orchestrator._RecoverableCycleJournal.release
+        def release(journal):
+            first = not journal._released
+            actual(journal)
+            if first: raise OSError("synthetic custody release error")
+        with patch.object(orchestrator._RecoverableCycleJournal, "release", release):
+            (code, result, error), factories, launches, _ = helper.run_fixture(f,
+                argv=self.argv(helper, f, cycle=events[-1]["cycle_id"]), time=self.clock(110))
+        self.assertEqual(code, 2); self.assertIsNone(result)
+        self.assertIn("custody release error", error)
+        self.assertFalse(factories); self.assertFalse(launches)
+        self.assertEqual(receipt.read_bytes(), raw)
+        self.assertEqual({sig: signal.getsignal(sig) for sig in handlers}, handlers)
+        owner = orchestrator._RecoverableCycleJournal.acquire_for_recovery(str(f.queue), events[-1]["cycle_id"])
+        owner.release()
+
+    def test_recovery_cli_lost_result_return_reports_reconciliation_without_old_witness(self):
+        from unittest.mock import patch
+        helper, f = self.fixture()
+        provider = orchestrator.atlas_work_items.AtlasWorkItemOperationProvider
+        actual, returns = provider.record_result, []
+        def record(instance, operation, result):
+            original = copy.deepcopy(result.to_dict())
+            actual(instance, operation, result)
+            returns.append(original)
+            raise OSError("synthetic lost result return")
+        with patch.object(provider, "record_result", record):
+            (code, result, error), factories, launches, _ = helper.run_fixture(f,
+                argv=self.argv(helper, f), time=self.clock(100))
+        self.assertEqual(code, 2, (result, error))
+        self.assertEqual(len(returns), 1); self.assertEqual(len(launches), 1)
+        self.assertTrue(result["unresolved"]); self.assertIsNone(result["closure_witness"])
+        self.assertEqual(result["recovery"]["status"], "reconciliation_required")
+        self.assertEqual(result["recovery"]["mode"], "fresh")
+        self.assertEqual(result["recovery"]["evidence_source"], "controller_memory_after_release")
+        events = orchestrator._decode_cycle_receipt_v2(self.receipt(f).read_bytes())
+        self.assertEqual(events[-1]["event"], "terminal")
+        self.assertTrue(events[-1]["unresolved"])
+        f.reload(); self.assertEqual(f.item["result"], returns[0])
+        raw = self.receipt(f).read_bytes()
+        (code, refused, error), factories, launches, _ = helper.run_fixture(f,
+            argv=self.argv(helper, f, cycle=events[-1]["cycle_id"]), time=self.clock(110))
+        self.assertEqual(code, 2, (refused, error))
+        self.assertEqual(refused["recovery"]["status"], "reconciliation_required")
+        self.assertFalse(factories); self.assertFalse(launches)
+        self.assertEqual(self.receipt(f).read_bytes(), raw)
+
+
+_RECOVERY_ROLE_PROCESS = r'''
+import json,os,subprocess,sys,time
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+import atlas_local_sizing
+control=json.loads(sys.argv[2]); fd=int(sys.argv[3])
+def notify(value): os.write(fd,(json.dumps(value)+'\n').encode())
+def wait_file(name):
+ deadline=time.monotonic()+15
+ while not Path(control[name]).exists():
+  if time.monotonic()>=deadline: raise RuntimeError('finite producer release deadline')
+  time.sleep(.01)
+rows=json.load(open(os.environ['ATLAS_TEAM_ROLE_TASKS_FILE']))
+tasks=rows['tasks'] if isinstance(rows,dict) else rows
+complete={t['role_id'] for t in tasks if t.get('status')=='complete' and not t.get('missing_outputs')}
+run=json.load(open(os.environ['ATLAS_TEAM_RUN_FILE']))
+results=[]
+for task in tasks:
+ if task['role_id'] in complete or not set(task.get('consumes',[])).issubset(complete): continue
+ atlas_local_sizing.assignment_for_task(task)
+ marker={'work_item_id':os.environ['ATLAS_WORK_ITEM_ID'],'role_id':task['role_id'],'run_id':run['id'],
+  'invocation':str(Path(os.environ['ATLAS_TEAM_RUN_FILE']).parent),'producer_pid':os.getpid()}
+ out=os.open(control['markers'],os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)
+ try: os.write(out,(json.dumps(marker,sort_keys=True)+'\n').encode());os.fsync(out)
+ finally: os.close(out)
+ if control['cut'] in {'live_worker','descendant'}:
+  descendant=None
+  if control['cut']=='descendant':
+   script="import sys,time;from pathlib import Path;deadline=time.monotonic()+15\nwhile not Path(sys.argv[1]).exists():\n if time.monotonic()>=deadline: raise SystemExit(0)\n time.sleep(.01)\n"
+   descendant=subprocess.Popen([sys.executable,'-B','-c',script,control['descendant_release']],close_fds=True)
+  notify({'event':'producer_live','leader':os.getpid(),'descendant':None if descendant is None else descendant.pid,'pgid':os.getpgrp()})
+  wait_file('producer_release')
+ review={'verdict':'pass','reason':'Inspected the scoped implementation and substantive verification against its goal.',
+  'evidence':['Finite process verification satisfies the acceptance contract.']} if task.get('goal_gate') else None
+ results.append({'role_id':task['role_id'],'status':'complete','outputs':{key:'Substantive finite process '+key for key in task['must_produce']},
+  'evidence':['Independent finite Python producer completed.'],'goal_review':review})
+ break
+if len(results)!=1: raise RuntimeError('producer must execute exactly one new role')
+with open(os.environ['ATLAS_TEAM_ROLE_RESULTS_FILE'],'w') as stream:
+ json.dump(results,stream);stream.flush();os.fsync(stream.fileno())
+notify({'event':'producer_published','pid':os.getpid(),'path':os.environ['ATLAS_TEAM_ROLE_RESULTS_FILE']})
+'''
+
+
+_RECOVERY_COORDINATOR_PROCESS = r'''
+import importlib.machinery,importlib.util,json,os,selectors,signal,subprocess,sys,time,traceback
+from pathlib import Path
+manifest=json.loads(Path(sys.argv[1]).read_text()); fd=int(sys.argv[2]); label=sys.argv[3]
+signal.alarm(40)
+sys.path.insert(0,manifest['runtime_source'])
+loader=importlib.machinery.SourceFileLoader('actual_recovery_candidate_'+label,manifest['driver'])
+spec=importlib.util.spec_from_loader(loader.name,loader);m=importlib.util.module_from_spec(spec);sys.modules[loader.name]=m;loader.exec_module(m)
+control=manifest['control'];cut=manifest.get('cut');observing=manifest.get('observe',False)
+def notify(value):
+ value={'coordinator_pid':os.getpid(),'label':label,**value}
+ os.write(fd,(json.dumps(value,sort_keys=True)+'\n').encode())
+ with open(control['records'],'a') as stream: stream.write(json.dumps(value,sort_keys=True)+'\n');stream.flush();os.fsync(stream.fileno())
+def barrier(event):
+ notify({'event':event})
+ selector=selectors.DefaultSelector();selector.register(sys.stdin,selectors.EVENT_READ)
+ try:
+  if not selector.select(20) or sys.stdin.readline().strip()!='go': raise RuntimeError('explicit coordinator IPC deadline/release')
+ finally: selector.close()
+def cut_at(name):
+ if cut==name: barrier('cut:'+name)
+notify({'event':'imported'})
+m._bounded_cli_runtime=lambda:Path(manifest['runtime_fixture'])
+m.atlas_work_items.__file__=str(Path(manifest['runtime_fixture'])/'atlas_work_items.py')
+original_popen=subprocess.Popen
+expected=[str(Path(manifest['runtime_fixture'])/'atlas-agent-role-runner'),'--command-config',manifest['command_config'],'--max-roles','1']
+def popen(command,*args,**kwargs):
+ if isinstance(command,list) and command and 'atlas-agent-role-runner' in str(command[0]):
+  if command!=expected: raise AssertionError('unexpected canonical role argv: '+repr(command))
+  if observing: raise AssertionError('terminal observer launched a role')
+  notify({'event':'role_launch','argv':command,'cwd':str(kwargs.get('cwd')),'start_new_session':kwargs.get('start_new_session')})
+  if kwargs.get('start_new_session') is not True: raise AssertionError('role fixture lost owned process group')
+  kwargs['pass_fds']=(fd,)
+  command=[sys.executable,'-B',manifest['producer'],manifest['runtime_source'],json.dumps(control|{'cut':cut}),str(fd)]
+ return original_popen(command,*args,**kwargs)
+subprocess.Popen=popen
+provider=m.atlas_work_items.AtlasWorkItemOperationProvider
+claim=provider.claim;record=provider.record_result
+calls={'claim':0,'record_result':0,'append':0}
+def claimed(self,operation):
+ if observing: raise AssertionError('terminal observer claimed work')
+ calls['claim']+=1;result=claim(self,operation);notify({'event':'claim_applied'})
+ cut_at('claim_applied');return result
+def recorded(self,operation,result):
+ if observing: raise AssertionError('terminal observer wrote result')
+ calls['record_result']+=1;record(self,operation,result);notify({'event':'result_applied'})
+ cut_at('result_applied')
+ if cut=='result_lost_return': raise OSError('deterministic lost actual result return')
+provider.claim=claimed;provider.record_result=recorded
+append=m._RecoverableCycleJournal._append
+def appended(self,row,**kwargs):
+ if observing: raise AssertionError('terminal observer appended receipt')
+ append(self,row,**kwargs);calls['append']+=1
+ notify({'event':'append_return','frontier':row['event'],'seq':self._events[-1]['seq']})
+ if cut=='persisted_stop' and row['event']=='claim_settled':Path(manifest['stop_file']).touch()
+ cut_at(row['event'])
+m._RecoverableCycleJournal._append=appended
+if manifest.get('hold_acquire'):
+ acquire=m._RecoverableCycleJournal.acquire_for_recovery.__func__
+ def acquired(cls,queue,cycle):
+  owner=acquire(cls,queue,cycle);barrier('owner');return owner
+ m._RecoverableCycleJournal.acquire_for_recovery=classmethod(acquired)
+if manifest.get('start_barrier'): barrier('ready_to_start')
+sys.argv=['atlas-agent-orchestrator',*manifest['argv']]
+code=0
+try:
+ m.main()
+except SystemExit as exc: code=exc.code
+except BaseException:
+ traceback.print_exc();code=97
+notify({'event':'finished','code':code,'calls':calls})
+raise SystemExit(code)
+'''
+
+
+class _RecoveryHarnessInjectedFailure(Exception):
+    """A named harness-only failure, never a dependency or product refusal."""
+
+
+def _capture_recovery_test_host(child, control: Path, *, timeout=65):
+    """Boundedly drain/reap/close an owned host and retain facts before assertions."""
+    import subprocess
+    out, err = b'', b''
+    facts = {'pid': child.pid, 'timed_out': False, 'capture_errors': [], 'actions': []}
+    complete = False
+    def retain(previous, value):
+        if value is None: return previous
+        value = value.encode() if isinstance(value, str) else value
+        if value.startswith(previous): return value
+        if previous.startswith(value): return previous
+        return previous + value
+    def capture(exception):
+        nonlocal out, err
+        out, err = retain(out, exception.output), retain(err, exception.stderr)
+    try:
+        try:
+            stdout, stderr = child.communicate(timeout=timeout)
+            out, err, complete = retain(out, stdout), retain(err, stderr), True
+        except subprocess.TimeoutExpired as exc:
+            facts['timed_out'] = True; capture(exc)
+        except BaseException as exc:
+            facts['capture_errors'].append(repr(exc))
+    finally:
+        try:
+            if not complete:
+                # Drain even when poll observes an exited-at-timeout race.
+                for action in ('terminate', 'kill'):
+                    if child.poll() is None:
+                        facts['actions'].append(action)
+                        try: getattr(child, action)()
+                        except ProcessLookupError: pass
+                    try:
+                        stdout, stderr = child.communicate(timeout=3)
+                        out, err, complete = retain(out, stdout), retain(err, stderr), True
+                        break
+                    except subprocess.TimeoutExpired as exc: capture(exc)
+                    except BaseException as exc: facts['capture_errors'].append(repr(exc))
+            try:
+                facts['returncode'] = child.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                if child.poll() is None:
+                    facts['actions'].append('kill-before-final-wait'); child.kill()
+                facts['returncode'] = child.wait(timeout=3)
+        except BaseException as exc:
+            facts['capture_errors'].append(repr(exc)); facts['returncode'] = child.returncode
+        finally:
+            for name in ('stdin', 'stdout', 'stderr'):
+                stream = getattr(child, name, None)
+                if stream is not None:
+                    try: stream.close()
+                    except BaseException as exc: facts['capture_errors'].append(repr(exc))
+            facts['streams_closed'] = {name: getattr(child, name, None) is None or getattr(child, name).closed
+                for name in ('stdin', 'stdout', 'stderr')}
+            facts.update(stdout_size=len(out), stderr_size=len(err), drain_complete=complete,
+                stdout_sha256=hashlib.sha256(out).hexdigest(), stderr_sha256=hashlib.sha256(err).hexdigest())
+            (control/'host.stdout').write_bytes(out); (control/'host.stderr').write_bytes(err)
+            (control/'host-result.json').write_text(json.dumps(facts, indent=2)+'\n')
+    return facts, out, err
+
+
+class _RecoveryProcessTrial:
+    """Helper-only subreaper host; all process identities come from owned IPC."""
+    def __init__(self, control: Path, trial: str):
+        import ctypes
+        self.case, self.control, self.trial = unittest.TestCase(), control, trial
+        import signal
+        def interrupted(signum, frame): raise RuntimeError("finite subreaper host interrupted/deadline")
+        signal.signal(signal.SIGTERM, interrupted); signal.signal(signal.SIGALRM, interrupted); signal.alarm(35)
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.prctl(36, 1, 0, 0, 0) != 0:
+            raise OSError(ctypes.get_errno(), "test child-subreaper unavailable")
+        self.helper = BoundedCliTests(); self.case.addCleanup(self.helper.doCleanups)
+        self.f = self.helper.fixture()
+        self.children, self.events, self.adopted = [], [], []
+        self.case.addCleanup(self.cleanup_adopted)
+        self.producer = control / 'producer.py'; self.producer.write_text(_RECOVERY_ROLE_PROCESS)
+        self.coordinator = control / 'coordinator.py'; self.coordinator.write_text(_RECOVERY_COORDINATOR_PROCESS)
+        self.control_values = {key: str(control / value) for key, value in {
+            'markers':'role-effects.jsonl','records':'coordinator-records.jsonl',
+            'producer_release':'producer.release','descendant_release':'descendant.release'}.items()}
+        self.base = self.helper.argv(self.f, **{'atlas-cycle-seconds':120,'atlas-worker-timeout-seconds':20}) + ['--atlas-recoverable']
+        self.summary = {'trial':trial,'host_pid':__import__('os').getpid(),'coordinators':[]}
+
+    def spawn(self, label, *, cycle=None, cut=None, observe=False, hold=False, start=False):
+        import os, subprocess
+        values = {'driver':str(ROOT/'atlas-agent-orchestrator'),'runtime_source':str(ROOT),
+            'runtime_fixture':str(self.f.runtime/'templates/local-automation-runtime'),'command_config':str(self.f.config),
+            'producer':str(self.producer),'control':self.control_values,'stop_file':str(self.f.root/'stop'),
+            'argv':self.base+(['--atlas-resume-cycle='+cycle] if cycle else []),'cut':cut,'observe':observe,
+            'hold_acquire':hold,'start_barrier':start}
+        manifest=self.control/(label+'.manifest.json');manifest.write_text(json.dumps(values))
+        read,write=os.pipe()
+        stdout=(self.control/(label+'.stdout')).open('wb');stderr=(self.control/(label+'.stderr')).open('wb')
+        child=subprocess.Popen([sys.executable,'-B',str(self.coordinator),str(manifest),str(write),label],
+            env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8','LC_ALL':'C.UTF-8','PYTHONDONTWRITEBYTECODE':'1'},
+            stdin=subprocess.PIPE,stdout=stdout,stderr=stderr,pass_fds=(write,),close_fds=True)
+        # Register ownership before assertions, writes or IPC observations.
+        row={'process':child,'fd':read,'buffer':b'','label':label,'stdout':stdout,'stderr':stderr,'events':[]}
+        self.children.append(row);self.case.addCleanup(self.cleanup_child,row)
+        os.close(write);os.set_blocking(read,False)
+        return row
+
+    def cleanup_child(self, row):
+        import subprocess
+        child=row['process']
+        if child.poll() is None:
+            child.terminate()
+            try: child.wait(timeout=2)
+            except subprocess.TimeoutExpired: child.kill();child.wait(timeout=3)
+        else: child.wait(timeout=1)
+        if child.stdin: child.stdin.close()
+        if row['fd'] is not None: __import__('os').close(row['fd']);row['fd']=None
+        row['stdout'].close();row['stderr'].close()
+        self.summary.setdefault('owned_children_reaped',[]).append({'pid':child.pid,'exit':child.returncode,
+            'label':row['label'],'streams_closed':True,'event_fd_closed':row['fd'] is None})
+
+    def event(self, row, wanted=None, timeout=8):
+        import os,selectors,time
+        deadline=time.monotonic()+timeout
+        selector=selectors.DefaultSelector();selector.register(row['fd'],selectors.EVENT_READ)
+        try:
+            while time.monotonic()<deadline:
+                while b'\n' in row['buffer']:
+                    line,row['buffer']=row['buffer'].split(b'\n',1);value=json.loads(line)
+                    row['events'].append(value);self.events.append(value)
+                    if wanted is None or value['event']==wanted: return value
+                if not selector.select(max(0,deadline-time.monotonic())): break
+                data=os.read(row['fd'],65536)
+                if not data: break
+                row['buffer']+=data
+        finally: selector.close()
+        raise AssertionError('missing process IPC '+str(wanted)+' for '+row['label']+'; '+(self.control/(row['label']+'.stderr')).read_text())
+
+    def release(self,row):
+        row['process'].stdin.write(b'go\n');row['process'].stdin.flush()
+
+    def finish(self,row,code=0):
+        event=self.event(row,'finished',timeout=15)
+        actual=row['process'].wait(timeout=5)
+        self.case.assertEqual(actual,code,(event,(self.control/(row['label']+'.stderr')).read_text()))
+        self.case.assertEqual(event['code'],code)
+        text=(self.control/(row['label']+'.stdout')).read_text().strip()
+        result=json.loads(text) if text.startswith('{') else None
+        self.summary['coordinators'].append({'label':row['label'],'pid':row['process'].pid,'exit':actual,'result':result,'calls':event['calls']})
+        return result,event['calls']
+
+    def kill(self,row):
+        row['process'].kill();self.case.assertEqual(row['process'].wait(timeout=5),-9)
+        self.summary['coordinators'].append({'label':row['label'],'pid':row['process'].pid,'exit':-9,'cut':row['events'][-1]})
+
+    def receipt(self):
+        receipts=list((self.f.root/'.atlas-supervisor').rglob('*.jsonl'));self.case.assertEqual(len(receipts),1)
+        path=receipts[0];return path,orchestrator._decode_cycle_receipt_v2(path.read_bytes())
+
+    def markers(self):
+        path=Path(self.control_values['markers'])
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def snapshot(self):
+        return {str(p.relative_to(self.f.root)):p.read_bytes() for p in self.f.root.rglob('*')
+            if p.is_file() and '.git' not in p.parts}
+
+    def save_state(self,label):
+        data=self.snapshot();directory=self.control/'facts'/label;directory.mkdir(parents=True)
+        hashes={}
+        for name,raw in data.items():
+            target=directory/name;target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(raw)
+            hashes[name]=hashlib.sha256(raw).hexdigest()
+        markers=Path(self.control_values['markers'])
+        raw=markers.read_bytes() if markers.exists() else b''
+        (directory/'independent-role-effects.jsonl').write_bytes(raw)
+        self.summary.setdefault('facts',{})[label]={'original_fixture_root':str(self.f.root),
+            'directory':str(directory),'files':hashes,'marker_sha256':hashlib.sha256(raw).hexdigest(),
+            'markers':self.markers()}
+        return data
+
+    def assert_refusal(self,label,cycle,before):
+        child=self.spawn(label,cycle=cycle);result,calls=self.finish(child,2)
+        self.case.assertEqual(result['recovery']['status'],'reconciliation_required',result)
+        self.case.assertIsNone(result['closure_witness'])
+        self.case.assertEqual(calls,{'claim':0,'record_result':0,'append':0})
+        self.case.assertEqual(self.snapshot(),before)
+        self.case.assertFalse(any(event['event']=='role_launch' for event in child['events']))
+        return result
+
+    def cut(self,name='claim_settled'):
+        child=self.spawn('A',cut=name)
+        self.event(child,'cut:'+name)
+        receipt,events=self.receipt()
+        self.case.assertEqual(events[-1]['event'],{'claim_applied':'claim_intent','result_applied':'result_intent'}.get(name,name))
+        return child,receipt,events
+
+    def verify_complete(self,cycle,initial,baseline=None):
+        receipt,events=self.receipt();markers=self.markers()
+        self.case.assertEqual(len(markers),5)
+        self.case.assertEqual([m['role_id'] for m in markers],[r['role_id'] for r in RESULT_ROLES])
+        self.case.assertEqual({m['work_item_id'] for m in markers},{self.f.source_id})
+        self.case.assertEqual(len({m['run_id'] for m in markers}),1)
+        self.case.assertEqual(len({m['invocation'] for m in markers}),5)
+        self.case.assertEqual(len({m['producer_pid'] for m in markers}),5)
+        runs=[json.loads((Path(m['invocation'])/'team-run.json').read_text()) for m in markers]
+        self.case.assertEqual([len(r['role_results']) for r in runs],[1,2,3,4,5])
+        self.case.assertEqual({r['id'] for r in runs},{markers[0]['run_id']})
+        self.case.assertEqual({Path(m['invocation']).parent.name for m in markers},{cycle+'.jobs'})
+        admission=events[len(initial)]
+        self.case.assertEqual(admission['event'],'recovery_admitted')
+        self.case.assertNotEqual(admission['controller_epoch'],initial[-1]['controller_epoch'])
+        self.case.assertEqual(admission['old_tail_acknowledgment'],'unknown')
+        self.case.assertIsNone(admission['prior_event_acknowledged'])
+        self.case.assertEqual(admission['revalidated_prefix_sha256'],hashlib.sha256(b''.join(orchestrator._CycleJournal._line(e) for e in initial)).hexdigest())
+        self.case.assertEqual(admission['counters'],initial[-1]['counters'])
+        self.case.assertEqual(admission['origin'],initial[-1]['origin'])
+        self.case.assertGreaterEqual(admission['elapsed_seconds'],initial[-1]['elapsed_seconds'])
+        if baseline is not None:
+            self.f.reload();self.case.assertEqual(self.f.payload['work_items'][0],baseline)
+        before=self.save_state('before-terminal-C');before_markers=Path(self.control_values['markers']).read_bytes()
+        c=self.spawn('C',cycle=cycle,observe=True);observed,calls=self.finish(c)
+        self.case.assertEqual(observed['recovery']['status'],'report_only')
+        self.case.assertTrue(observed['recovery']['validated'])
+        self.case.assertEqual(observed['terminal_outcome'],'completed')
+        self.case.assertIsNone(observed['closure_witness'])
+        self.case.assertEqual(calls,{'claim':0,'record_result':0,'append':0})
+        self.case.assertEqual(self.snapshot(),before)
+        self.case.assertEqual(Path(self.control_values['markers']).read_bytes(),before_markers)
+        self.case.assertEqual(events[-1]['event'],'closed')
+        self.save_state('after-terminal-C')
+        self.summary.update(markers=markers,terminal_bytes_unchanged=True,final_counters=events[-1]['counters'],cycle=cycle,
+            epochs=[initial[-1]['controller_epoch'],admission['controller_epoch']],original_origin=initial[-1]['origin'])
+        self.case.assertEqual(len({row['pid'] for row in self.summary['coordinators']}),len(self.summary['coordinators']))
+
+    def positive(self,mixed=False):
+        baseline=None
+        if mixed:
+            f=self.f
+            f.declared_resume(complete=True)
+            baseline=copy.deepcopy(f.item)
+            other=copy.deepcopy(f.item)
+            other.update(id='pending',operation_id='operation:pending',title='Pending finite workflow')
+            for key in ('workflow_runs','result','claim','previous_claims','process_uncertainty'):other.pop(key,None)
+            f.payload['work_items'].append(other);f.pins['admitted_item_ids']=sorted([f.source_id,'pending'])
+            f.write_queue();f.repin();f.source_id='pending'
+        self.summary['baseline_before_A']=copy.deepcopy(baseline)
+        self.save_state('before-A')
+        a,receipt,initial=self.cut()
+        self.case.assertEqual(initial[-1]['recovery_state']['progress_by_item'][self.f.source_id]['completed_roles'],['implementation'])
+        self.case.assertEqual(initial[-1]['counters'],{'steps':1,'claims_reserved':1,'roles_reserved':1,'observed_completed_roles':1})
+        self.summary['initial_tail']=copy.deepcopy(initial[-1])
+        self.save_state('A-settled-before-volatile-install')
+        cycle=initial[-1]['cycle_id'];self.kill(a)
+        b=self.spawn('B',cycle=cycle);result,calls=self.finish(b)
+        self.case.assertEqual(result['terminal_outcome'],'completed',result)
+        self.case.assertEqual(calls['claim'],4);self.case.assertEqual(calls['record_result'],4)
+        self.case.assertEqual(result['counters'],{'steps':6,'claims_reserved':5,'roles_reserved':5,'observed_completed_roles':5})
+        self.verify_complete(cycle,initial,baseline)
+
+    def wait_adopted_exit(self,pid,timeout=5):
+        import os,time
+        deadline=time.monotonic()+timeout
+        while time.monotonic()<deadline:
+            status=os.waitid(os.P_PID,pid,os.WEXITED|os.WNOHANG|os.WNOWAIT)
+            if status is not None:return status
+            time.sleep(.01)
+        raise AssertionError('owned adopted child did not exit before deadline')
+
+    def matrix(self,name):
+        import os,selectors,time
+        if name=='persisted_stop':
+            a=self.spawn('A',cut=name);result,calls=self.finish(a)
+            self.case.assertEqual(result['terminal_outcome'],'cancelled',result)
+            self.case.assertEqual(result['failure'],'stop');self.case.assertEqual(len(self.markers()),1)
+            receipt,events=self.receipt();cycle=events[-1]['cycle_id']
+            self.case.assertEqual(events[-1]['recovery_state']['cancellation'],{'cancelled':True,'cancel_reason':'stop'})
+            self.save_state('persisted-stop-before-removal');(self.f.root/'stop').unlink()
+            before=self.snapshot();b=self.spawn('B-stop-removed',cycle=cycle,observe=True)
+            observed,calls=self.finish(b)
+            self.case.assertEqual(observed['terminal_outcome'],'cancelled')
+            self.case.assertEqual(observed['recovery']['status'],'report_only');self.case.assertTrue(observed['recovery']['validated'])
+            self.case.assertEqual(calls,{'claim':0,'record_result':0,'append':0})
+            self.case.assertIsNone(observed['closure_witness']);self.case.assertEqual(self.snapshot(),before)
+            self.case.assertEqual(len(self.markers()),1)
+        elif name=='result_lost_return':
+            a=self.spawn('A',cut=name);result,calls=self.finish(a,2)
+            self.case.assertTrue(result['unresolved']);self.case.assertEqual(calls['record_result'],1)
+            receipt,events=self.receipt();self.case.assertEqual(events[-1]['event'],'terminal')
+            self.case.assertEqual(len(self.markers()),1)
+            before=self.save_state('lost-actual-result-return')
+            self.assert_refusal('B',events[-1]['cycle_id'],before)
+        elif name in {'live_worker','descendant','ipc_failure_live','ipc_failure_descendant'}:
+            producer_kind='descendant' if name in {'descendant','ipc_failure_descendant'} else 'live_worker'
+            a=self.spawn('A',cut=producer_kind);live=self.event(a,'producer_live')
+            leader,descendant=live['leader'],live['descendant']
+            self.adopted.append((leader,descendant)) # Pending custody precedes every fallible check/I/O.
+            if name.startswith('ipc_failure_'):
+                self.summary['pending_registered_before_injection']=[leader,descendant]
+                raise _RecoveryHarnessInjectedFailure('after fresh producer IPC before receipt/check/kill')
+            self.case.assertEqual(live['pgid'],leader)
+            self.case.assertEqual(descendant is not None,producer_kind=='descendant')
+            receipt,events=self.receipt();self.case.assertEqual(events[-1]['event'],'launch_intent')
+            self.case.assertEqual(len(self.markers()),1)
+            self.save_state('live-before-controller-kill');self.kill(a)
+            # This succeeds only for this host's fresh adopted unreaped child.
+            self.case.assertIsNone(os.waitid(os.P_PID,leader,os.WEXITED|os.WNOHANG|os.WNOWAIT))
+            self.summary['owned_adoption']={'fresh_ipc_leader':leader,'fresh_ipc_descendant':descendant,'leader_waitid_proved_child':True}
+            before=self.snapshot();self.assert_refusal('B-live',events[-1]['cycle_id'],before)
+            Path(self.control_values['producer_release']).touch()
+            published=self.event(a,'producer_published');self.case.assertTrue(Path(published['path']).is_file())
+            leader_status=self.wait_adopted_exit(leader)
+            self.case.assertEqual(leader_status.si_status,0)
+            if descendant is not None:
+                self.case.assertIsNone(os.waitid(os.P_PID,descendant,os.WEXITED|os.WNOHANG|os.WNOWAIT),
+                    'descendant must still live after producer exit')
+                self.summary['owned_adoption']['descendant_live_after_leader_exit']=True
+            before=self.save_state('later-artifact-leader-exited')
+            self.assert_refusal('B-later-artifact',events[-1]['cycle_id'],before)
+            self.case.assertEqual(len(self.markers()),1)
+        elif name=='lock':
+            a,receipt,events=self.cut('recovery_ready');before=self.save_state('controller-lock-held')
+            result=self.assert_refusal('B-lock-loser',events[-1]['cycle_id'],before)
+            self.case.assertIn('temporarily unavailable',result['failure'].lower())
+            self.release(a);result,calls=self.finish(a)
+            self.case.assertEqual(result['terminal_outcome'],'completed');self.case.assertEqual(len(self.markers()),5)
+        elif name=='contenders':
+            a,receipt,events=self.cut();self.save_state('contender-origin-settled');self.kill(a)
+            cycle=events[-1]['cycle_id'];before=self.snapshot()
+            contenders=[self.spawn(label,cycle=cycle,hold=True,start=True) for label in ('B1','B2')]
+            for row in contenders:self.event(row,'ready_to_start')
+            for row in contenders:self.release(row)
+            winner=None;loser=None;deadline=time.monotonic()+8
+            while time.monotonic()<deadline and (winner is None or loser is None):
+                ready,_,_=__import__('select').select([row['fd'] for row in contenders],[],[],max(0,deadline-time.monotonic()))
+                self.case.assertTrue(ready,'contender ownership IPC deadline')
+                for fd in ready:
+                    row=next(row for row in contenders if row['fd']==fd)
+                    value=self.event(row,timeout=1)
+                    if value['event']=='owner':
+                        self.case.assertIsNone(winner,'two simultaneous custody owners');winner=row
+                    elif value['event']=='finished':
+                        self.case.assertEqual(value['code'],2);loser=row
+                        row['finished_event']=value
+                    # A finished loser can close its event pipe before winner release.
+                    if loser is not None:break
+                if loser is not None and winner is None:
+                    remaining=next(row for row in contenders if row is not loser)
+                    self.event(remaining,'owner');winner=remaining
+            self.case.assertIsNotNone(winner);self.case.assertIsNotNone(loser)
+            self.case.assertEqual(loser['process'].wait(timeout=3),2)
+            self.case.assertEqual(loser['finished_event']['calls'],{'claim':0,'record_result':0,'append':0})
+            loser_result=json.loads((self.control/(loser['label']+'.stdout')).read_text())
+            self.summary['coordinators'].append({'label':loser['label'],'pid':loser['process'].pid,
+                'exit':2,'result':loser_result,'calls':loser['finished_event']['calls']})
+            self.case.assertEqual(self.snapshot(),before)
+            self.summary['contender_custody']={'winner':winner['process'].pid,'loser':loser['process'].pid,'single_owner':True}
+            self.release(winner);result,calls=self.finish(winner)
+            self.case.assertEqual(result['terminal_outcome'],'completed',result)
+            self.case.assertEqual(calls['claim'],4)
+            self.verify_complete(cycle,events)
+        else:
+            a,receipt,events=self.cut(name)
+            self.summary['initial_tail']=copy.deepcopy(events[-1])
+            self.save_state('unsafe-cut-before-controller-kill');self.kill(a)
+            before=self.snapshot();result=self.assert_refusal('B',events[-1]['cycle_id'],before)
+            self.case.assertEqual(result['counters'],events[-1]['counters'])
+            if name=='step_reserved':self.case.assertEqual(result['recovery']['reason'],'unsupported_frontier')
+            self.case.assertEqual(len(self.markers()),0 if name in {'claim_applied','step_reserved'} else 1)
+        self.save_state('final-preserved-evidence')
+        self.summary['unsafe_or_ownership_row']=name
+
+    def cleanup_adopted(self):
+        import os,signal,time
+        # Registered coordinator cleanups run first. A may already have reaped
+        # its producer; any remaining orphan becomes this subreaper's child.
+        Path(self.control_values['producer_release']).touch();Path(self.control_values['descendant_release']).touch()
+        for leader,descendant in self.adopted:
+            pids=[pid for pid in (leader,descendant) if pid is not None]
+            self.case.assertTrue(all(type(pid) is int and pid>0 for pid in pids))
+            def current():
+                states={}
+                for pid in pids:
+                    try:states[pid]=os.waitid(os.P_PID,pid,os.WEXITED|os.WNOHANG|os.WNOWAIT)
+                    except ChildProcessError:pass
+                return states
+            for sig,seconds in ((None,2),(signal.SIGTERM,1),(signal.SIGKILL,2)):
+                states=current()
+                if sig is not None:
+                    if leader in states:
+                        # Retain an owned unreaped leader through group cleanup.
+                        os.waitid(os.P_PID,leader,os.WEXITED|os.WNOHANG|os.WNOWAIT)
+                        try:
+                            if os.getpgid(leader)==leader:os.killpg(leader,sig)
+                        except ProcessLookupError:pass
+                    for pid,state in current().items():
+                        if state is None:
+                            os.waitid(os.P_PID,pid,os.WEXITED|os.WNOHANG|os.WNOWAIT)
+                            try:os.kill(pid,sig)
+                            except ProcessLookupError:pass
+                deadline=time.monotonic()+seconds
+                while time.monotonic()<deadline:
+                    states=current()
+                    if all(state is not None for state in states.values()):break
+                    time.sleep(.01)
+                if all(state is not None for state in states.values()):break
+            self.case.assertTrue(all(state is not None for state in states.values()),'finite adopted fixture still live')
+            reaped=[]
+            for pid in pids:
+                if pid not in states:
+                    self.summary.setdefault('pending_not_current_child_after_coordinator_reap',[]).append(pid)
+                    continue
+                got,status=os.waitpid(pid,os.WNOHANG)
+                self.case.assertEqual(got,pid,'finite adopted fixture failed to reap')
+                reaped.append({'pid':pid,'wait_status':status})
+            self.summary.setdefault('adopted_reaped',[]).append(reaped)
+
+    def run(self):
+        import shutil,traceback
+        error=None
+        try:
+            if self.trial=='positive':self.positive()
+            elif self.trial=='mixed':self.positive(True)
+            else:self.matrix(self.trial)
+        except _RecoveryHarnessInjectedFailure as exc:
+            if self.trial not in {'ipc_failure_live','ipc_failure_descendant'}:raise
+            self.summary.update(expected_injection=str(exc),injection_traceback=traceback.format_exc())
+        except BaseException:
+            error=traceback.format_exc();raise
+        finally:
+            body_error=error;snapshot_error=cleanup_error=None;snapshot_exception=None;clean=False
+            try:
+                try:
+                    if self.f.root.exists() and 'failure-state' not in self.summary.get('facts',{}):self.save_state('failure-state' if error else 'final-state')
+                except BaseException as exc:
+                    snapshot_exception=exc;snapshot_error=traceback.format_exc()
+                finally:
+                    # Snapshot/proof I/O cannot bypass bounded owned cleanup.
+                    try:clean=self.case.doCleanups()
+                    except BaseException:cleanup_error=traceback.format_exc()
+                    if not clean and cleanup_error is None:cleanup_error='owned child/custody cleanup failed'
+                    self.summary['cleanup_passed']=clean
+            finally:
+                error=error or snapshot_error or cleanup_error
+                self.summary.update(error=error,snapshot_error=snapshot_error,cleanup_error=cleanup_error,events=self.events)
+                (self.control/'proof.json').write_text(json.dumps(self.summary,indent=2)+'\n')
+            if not clean:raise AssertionError(cleanup_error)
+            if snapshot_exception is not None and body_error is None:raise snapshot_exception
+
+
+
+class RecoveryProcessTests(unittest.TestCase):
+    """Each method launches its own finite subreaper host and fresh coordinators."""
+    def trial(self,name):
+        import os,subprocess,tempfile,uuid
+        configured=os.environ.get('ATLAS_RECOVERY_TEST_EVIDENCE')
+        base=Path(configured) if configured else Path(tempfile.mkdtemp(prefix='atlas-recovery-process-'))
+        base.mkdir(parents=True,exist_ok=True)
+        control=base/(name+'-'+uuid.uuid4().hex);control.mkdir()
+        script="import importlib.util,sys;from pathlib import Path\ns=importlib.util.spec_from_file_location('actual_recovery_process_tests',sys.argv[1]);m=importlib.util.module_from_spec(s);sys.modules[s.name]=m;s.loader.exec_module(m);m._RecoveryProcessTrial(Path(sys.argv[2]),sys.argv[3]).run()"
+        child=subprocess.Popen([sys.executable,'-B','-c',script,str(Path(__file__).resolve()),str(control),name],
+            env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8','LC_ALL':'C.UTF-8','PYTHONDONTWRITEBYTECODE':'1'},
+            stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        captured=[]
+        def capture(timeout):
+            if not captured:captured.append(_capture_recovery_test_host(child,control,timeout=timeout))
+            return captured[0]
+        self.addCleanup(lambda:capture(0)) # Registered before any host observation.
+        facts,out,err=capture(65)
+        self.assertFalse(facts['timed_out'],'finite subreaper host deadline; evidence '+str(control))
+        self.assertFalse(facts['capture_errors'],facts)
+        self.assertTrue(facts['drain_complete'] and all(facts['streams_closed'].values()),facts)
+        self.assertEqual(facts['returncode'],0,'process trial failed; evidence '+str(control)+'\n'+err.decode())
+        proof=json.loads((control/'proof.json').read_text())
+        self.assertIsNone(proof['error'],proof)
+        return proof
+
+    def test_recovery_process_distinct_A_B_C_five_once_markers(self):
+        self.trial('positive')
+
+    def test_recovery_process_mixed_complete_baseline_and_pending_item(self):
+        self.trial('mixed')
+
+
+    def test_recovery_process_actual_claim_applied_before_ack_refuses(self):
+        self.trial('claim_applied')
+
+    def test_recovery_process_actual_result_applied_kill_refuses(self):
+        self.trial('result_applied')
+
+    def test_recovery_process_actual_result_applied_lost_return_refuses(self):
+        self.trial('result_lost_return')
+
+    def test_recovery_process_actual_worker_returned_refuses(self):
+        self.trial('worker_returned')
+
+    def test_recovery_process_live_orphan_later_artifact_still_refuses(self):
+        self.trial('live_worker')
+
+    def test_recovery_process_descendant_survives_leader_refuses(self):
+        self.trial('descendant')
+
+    def test_recovery_process_live_controller_lock_loser(self):
+        self.trial('lock')
+
+    def test_recovery_process_two_resume_contenders_single_owner(self):
+        self.trial('contenders')
+
+    def test_recovery_process_actual_step_reserved_frontier_refuses(self):
+        self.trial('step_reserved')
+
+
+    def test_recovery_process_persisted_stop_removal_cannot_reopen(self):
+        self.trial('persisted_stop')
+
+
+class RecoveryHarnessFailureTests(unittest.TestCase):
+    def test_recovery_harness_failure_after_fresh_ipc_retains_pending_ownership_and_cleans(self):
+        for name in ('ipc_failure_live','ipc_failure_descendant'):
+            with self.subTest(trial=name):
+                runner=RecoveryProcessTests();self.addCleanup(runner.doCleanups)
+                proof=runner.trial(name)
+                pending={pid for pid in proof['pending_registered_before_injection'] if pid is not None}
+                self.assertTrue(pending)
+                self.assertEqual(proof['expected_injection'],'after fresh producer IPC before receipt/check/kill')
+                self.assertTrue(proof['cleanup_passed'])
+                self.assertEqual(len(proof['owned_children_reaped']),1)
+                self.assertTrue(proof['owned_children_reaped'][0]['streams_closed'])
+                reaped={row['pid'] for group in proof['adopted_reaped'] for row in group}
+                not_current=set(proof.get('pending_not_current_child_after_coordinator_reap',[]))
+                self.assertEqual(pending,reaped|not_current)
+                self.assertFalse(reaped&not_current)
+
+    def host(self,already_exited=False):
+        import io,subprocess
+        class Host:
+            pid=43210
+            def __init__(self):
+                self.returncode=0 if already_exited else None
+                self.stdin,self.stdout,self.stderr=io.BytesIO(),io.BytesIO(),io.BytesIO()
+                self.calls=[];self.communications=0
+            def communicate(self,timeout):
+                self.calls.append(('communicate',timeout));self.communications+=1
+                if self.communications==1:
+                    raise subprocess.TimeoutExpired('synthetic host',timeout,output=b'partial stdout',stderr=b'partial stderr')
+                if not already_exited and self.communications==2:
+                    raise subprocess.TimeoutExpired('synthetic host',timeout,output=b'partial stdout after TERM',stderr=b'partial stderr after TERM')
+                self.returncode=0 if already_exited else -9
+                return b'partial stdout after TERM drained',b'partial stderr after TERM drained'
+            def poll(self):self.calls.append(('poll',self.returncode));return self.returncode
+            def terminate(self):self.calls.append(('terminate',))
+            def kill(self):self.calls.append(('kill',));self.returncode=-9
+            def wait(self,timeout):self.calls.append(('wait',timeout));return self.returncode
+        return Host()
+
+    def directory(self,name):
+        import os,tempfile,uuid
+        configured=os.environ.get('ATLAS_RECOVERY_TEST_EVIDENCE')
+        if configured:
+            directory=Path(configured)/(name+'-'+uuid.uuid4().hex);directory.mkdir(parents=True)
+            return directory
+        temporary=tempfile.TemporaryDirectory(prefix='atlas-harness-failure-');self.addCleanup(temporary.cleanup)
+        return Path(temporary.name)
+
+    def capture_host(self,already_exited):
+        directory=self.directory('host-timeout-exited' if already_exited else 'host-timeout-live');host=self.host(already_exited)
+        facts,out,err=_capture_recovery_test_host(host,directory,timeout=.01)
+        saved=json.loads((directory/'host-result.json').read_text())
+        self.assertEqual(saved,facts)
+        self.assertTrue(facts['timed_out']);self.assertTrue(facts['drain_complete'])
+        self.assertTrue(all(facts['streams_closed'].values()))
+        self.assertFalse(facts['capture_errors'])
+        self.assertEqual((directory/'host.stdout').read_bytes(),out)
+        self.assertEqual((directory/'host.stderr').read_bytes(),err)
+        self.assertIn(b'partial stdout',out);self.assertIn(b'drained',out)
+        self.assertIn(b'partial stderr',err)
+        self.assertEqual(facts['stdout_sha256'],hashlib.sha256(out).hexdigest())
+        self.assertEqual(facts['stderr_sha256'],hashlib.sha256(err).hexdigest())
+        self.assertTrue(host.stdout.closed and host.stderr.closed and host.stdin.closed)
+        return facts,host.calls
+
+    def test_recovery_harness_live_host_timeout_keeps_partial_output_kills_reaps_and_closes(self):
+        facts,calls=self.capture_host(False)
+        self.assertEqual(facts['returncode'],-9)
+        self.assertEqual(facts['actions'],['terminate','kill'])
+        self.assertIn(('wait',1),calls)
+
+    def test_recovery_harness_exited_at_timeout_still_drains_records_exit_and_closes(self):
+        facts,calls=self.capture_host(True)
+        self.assertEqual(facts['returncode'],0)
+        self.assertEqual(facts['actions'],[])
+        self.assertEqual(len([call for call in calls if call[0]=='communicate']),2)
+        self.assertIn(('wait',1),calls)
+
+
+    def fake_run(self,directory,*,body_error=True,cleanup_ok=True,proof_error=False):
+        from types import SimpleNamespace
+        calls=[]
+        class Cleanup:
+            def doCleanups(inner):calls.append('cleanup');return cleanup_ok
+        class BrokenProof:
+            def __truediv__(inner,name):return inner
+            def write_text(inner,text):calls.append('proof');raise OSError('synthetic proof save error')
+        trial=_RecoveryProcessTrial.__new__(_RecoveryProcessTrial)
+        trial.case=Cleanup();trial.f=SimpleNamespace(root=directory);trial.events=[];trial.summary={};trial.trial='positive'
+        trial.control=BrokenProof() if proof_error else directory
+        def positive():
+            if body_error:raise RuntimeError('synthetic original trial error')
+        def snapshot(label):calls.append('snapshot');raise OSError('synthetic failure-state snapshot error')
+        trial.positive=positive;trial.save_state=snapshot
+        return trial,calls
+
+    def test_recovery_harness_snapshot_failure_cannot_skip_cleanup_and_retains_all_errors(self):
+        for cleanup_ok in (True,False):
+            with self.subTest(cleanup_ok=cleanup_ok):
+                directory=self.directory('snapshot-error')
+                trial,calls=self.fake_run(directory,cleanup_ok=cleanup_ok)
+                expected=RuntimeError if cleanup_ok else AssertionError
+                with self.assertRaises(expected):trial.run()
+                self.assertEqual(calls,['snapshot','cleanup'])
+                proof=json.loads((directory/'proof.json').read_text())
+                self.assertIn('synthetic original trial error',proof['error'])
+                self.assertIn('synthetic failure-state snapshot error',proof['snapshot_error'])
+                self.assertEqual(proof['cleanup_passed'],cleanup_ok)
+                self.assertEqual(proof['cleanup_error'],None if cleanup_ok else 'owned child/custody cleanup failed')
+
+    def test_recovery_harness_proof_save_failure_occurs_only_after_unconditional_cleanup(self):
+        directory=self.directory('proof-save-error')
+        trial,calls=self.fake_run(directory,body_error=False,proof_error=True)
+        with self.assertRaisesRegex(OSError,'synthetic proof save error'):trial.run()
+        self.assertEqual(calls,['snapshot','cleanup','proof'])
+        self.assertTrue(trial.summary['cleanup_passed'])
+        self.assertIn('snapshot error',trial.summary['snapshot_error'])
+        (directory/'control-result.json').write_text(json.dumps({'calls':calls,'cleanup_passed':trial.summary['cleanup_passed'],
+            'snapshot_error':trial.summary['snapshot_error'],'proof_error':'synthetic proof save error'},indent=2)+'\n')
+
+
+    def test_recovery_harness_pending_cleanup_checks_current_child_and_group_before_signaling(self):
+        import signal
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        for owned in (False,True):
+            with self.subTest(current_child=owned):
+                directory=self.directory('pending-custody-check')
+                trial=_RecoveryProcessTrial.__new__(_RecoveryProcessTrial)
+                trial.case=self;trial.summary={};trial.adopted=[(123,None)]
+                trial.control_values={name:str(directory/name) for name in ('producer_release','descendant_release')}
+                state={'exited':False,'clock':0}
+                def waitid(*args):
+                    if not owned:raise ChildProcessError('not this host child')
+                    return SimpleNamespace(si_status=0) if state['exited'] else None
+                def clock():state['clock']+=.1;return state['clock']
+                def terminate(pid,sig):state['exited']=True
+                with patch('os.waitid',side_effect=waitid),patch('os.getpgid',return_value=999), \
+                     patch('os.kill',side_effect=terminate) as kill,patch('os.killpg') as group, \
+                     patch('os.waitpid',return_value=(123,0)),patch('time.monotonic',side_effect=clock),patch('time.sleep'):
+                    trial.cleanup_adopted()
+                group.assert_not_called()
+                if owned:
+                    kill.assert_called_once_with(123,signal.SIGTERM)
+                    self.assertEqual(trial.summary['adopted_reaped'],[[{'pid':123,'wait_status':0}]])
+                else:
+                    kill.assert_not_called()
+                    self.assertEqual(trial.summary['pending_not_current_child_after_coordinator_reap'],[123])
+                (directory/'control-result.json').write_text(json.dumps({'current_child':owned,
+                    'group_signal_calls':group.call_count,'direct_signal_calls':kill.call_count,'summary':trial.summary},indent=2)+'\n')

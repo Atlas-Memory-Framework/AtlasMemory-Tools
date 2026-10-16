@@ -819,6 +819,396 @@ def _decode_cycle_receipt(raw: bytes) -> list[dict]:
     return copy.deepcopy(events)
 
 
+class _RecoveryProtocol:
+    """Pure v2 shape checks. Readable history supplies candidates, never authority."""
+    FIELDS = {"controller_epoch", "origin", "recovery_state", "revalidated_prefix_sha256", "old_tail_acknowledgment"}
+    BOUNDARIES = {"recovery_ready", "claim_settled", "recovery_admitted", "terminal", "closed"}
+
+    @staticmethod
+    def require(ok: bool, message: str) -> None:
+        if not ok:
+            raise ValueError(message)
+
+    @classmethod
+    def exact(cls, value, keys, label):
+        cls.require(type(value) is dict and set(value) == set(keys), f"invalid {label} fields")
+        return value
+
+    @classmethod
+    def text(cls, value, label):
+        cls.require(type(value) is str and bool(value.strip()), f"invalid {label}")
+
+    @classmethod
+    def hex(cls, value, lengths, label):
+        cls.require(type(value) is str and len(value) in lengths
+                    and all(ch in "0123456789abcdef" for ch in value), f"invalid {label}")
+
+    @classmethod
+    def number(cls, value, label):
+        try:
+            valid = type(value) in (int, float) and math.isfinite(value) and value >= 0
+        except OverflowError:
+            valid = False
+        cls.require(valid, f"invalid finite nonnegative {label}")
+
+    @classmethod
+    def integer(cls, value, label):
+        cls.require(type(value) is int and value >= 0, f"invalid {label}")
+
+    @classmethod
+    def strings(cls, value, label, *, nonempty=False):
+        cls.require(type(value) is list and (bool(value) or not nonempty), f"invalid {label}")
+        for item in value:
+            cls.text(item, label)
+        cls.require(value == sorted(set(value)), f"{label} must be sorted and unique")
+
+    @classmethod
+    def path(cls, value, *, absolute=True):
+        cls.text(value, "path")
+        cls.require(not any(ch in value for ch in "\x00\\*?[]:") and not value.endswith("/")
+                    and value.startswith("/") == absolute and not value.startswith("~")
+                    and all(part not in {"", ".", ".."} for part in (value[1:] if absolute else value).split("/"))
+                    and (absolute or ".git" not in value.split("/")), "invalid canonical path")
+
+    @classmethod
+    def origin(cls, value):
+        cls.exact(value, {"boot_id", "entry_monotonic", "pins_path"}, "origin")
+        cls.require(type(value["boot_id"]) is str and re.fullmatch(
+            r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", value["boot_id"]) is not None,
+            "invalid Linux boot UUID")
+        cls.number(value["entry_monotonic"], "entry_monotonic")
+        cls.path(value["pins_path"])
+
+    @classmethod
+    def snapshot(cls, snapshot, admitted):
+        cls.exact(snapshot, {"input_digests", "template_candidates", "runtime_head", "execution_heads",
+                            "entry_changes", "immutable_inputs", "expected_static"}, "source_snapshot")
+        digests = snapshot["input_digests"]
+        cls.require(type(digests) is dict and bool(digests), "invalid input_digests")
+        for path, digest in digests.items():
+            cls.path(path)
+            cls.hex(digest, {64}, "input digest")
+        candidates = snapshot["template_candidates"]
+        cls.strings(candidates, "template_candidates", nonempty=True)
+        cls.require(set(candidates).issubset(digests), "template candidate lacks input digest")
+        for path in candidates:
+            cls.path(path)
+        cls.hex(snapshot["runtime_head"], {40, 64}, "runtime_head")
+        heads = snapshot["execution_heads"]
+        cls.require(type(heads) is dict and bool(heads), "invalid execution_heads")
+        for path, head in heads.items():
+            cls.path(path)
+            cls.hex(head, {40, 64}, "execution head")
+        cls.exact(snapshot["entry_changes"], heads, "entry_changes")
+        for entries in snapshot["entry_changes"].values():
+            cls.require(type(entries) is list, "invalid entry_changes list")
+            paths = []
+            for entry in entries:
+                cls.exact(entry, {"path", "index_sha256", "worktree_sha256", "index_state", "worktree_state"}, "entry change")
+                cls.path(entry["path"], absolute=False)
+                paths.append(entry["path"])
+                for layer in ("index", "worktree"):
+                    state = entry[layer + "_state"]
+                    states = {"unchanged", "modified", "deleted", "untracked"} | ({"added"} if layer == "index" else set())
+                    cls.require(type(state) is str and state in states, "invalid entry layer state")
+                    digest = entry[layer + "_sha256"]
+                    present = state in {"unchanged", "modified", "added" if layer == "index" else "untracked"}
+                    cls.require((digest is not None) == present, "entry layer digest/state mismatch")
+                    if digest is not None:
+                        cls.hex(digest, {64}, "entry layer digest")
+                cls.require((entry["index_state"] == "untracked") == (entry["worktree_state"] == "untracked")
+                            and (entry["index_state"] != "deleted" or entry["worktree_state"] in {"deleted", "untracked"}),
+                            "entry layers disagree")
+            cls.strings(paths, "entry paths")
+        immutable = snapshot["immutable_inputs"]
+        cls.require(type(immutable) is dict and set(admitted).issubset(immutable), "invalid immutable_inputs")
+        operations = []
+        for sid, item in immutable.items():
+            cls.text(sid, "immutable source id")
+            cls.exact(item, {"source_id", "operation_id", "source_type", "title", "target_repo", "execution_repo",
+                             "base_branch", "write_scope", "depends_on", "context", "scheduling"}, "immutable input")
+            cls.require(item["source_id"] == sid and item["source_type"] == "atlas_work_item", "immutable source mismatch")
+            cls.text(item["operation_id"], "immutable operation id")
+            operations.append(item["operation_id"])
+            for key in ("title", "target_repo", "base_branch"):
+                cls.require(type(item[key]) is str, f"invalid immutable {key}")
+            cls.path(item["execution_repo"])
+            cls.require(item["execution_repo"] in heads, "immutable checkout is not enumerated")
+            cls.strings(item["write_scope"], "write_scope")
+            for path in item["write_scope"]:
+                cls.path(path, absolute=False)
+            cls.strings(item["depends_on"], "depends_on")
+            cls.require(set(item["depends_on"]).issubset(immutable), "missing immutable dependency")
+            cls.require(type(item["context"]) is dict, "invalid immutable context")
+            cls.exact(item["scheduling"], {"priority", "parallel_group", "critical_path_rank", "combine_policy",
+                                         "validation_tier", "workflow_kind", "team_template", "required_outputs"}, "scheduling")
+            if sid in admitted:
+                cls.require(atlas_work_items.content_hash(item) == admitted[sid], "immutable fingerprint mismatch")
+        cls.require(len(operations) == len(set(operations)), "duplicate immutable operation")
+        reachable, active = set(), set()
+        def visit(sid):
+            cls.require(sid not in active, "cyclic immutable dependency")
+            if sid in reachable:
+                return
+            active.add(sid)
+            for dependency in immutable[sid]["depends_on"]:
+                visit(dependency)
+            active.remove(sid)
+            reachable.add(sid)
+        for sid in admitted:
+            visit(sid)
+        cls.require(reachable == set(immutable), "immutable closure is not exact")
+        cls.exact(snapshot["expected_static"], admitted, "expected_static")
+        for sid, expected in snapshot["expected_static"].items():
+            cls.require(type(expected) is dict and "run_id" not in expected and "completed_roles_before" not in expected,
+                        "expected_static contains progress")
+            _bounded_result_assessment({}, expected | {"run_id": None, "completed_roles_before": []})
+            cls.require(expected["source_id"] == sid and expected["operation_id"] == immutable[sid]["operation_id"],
+                        "static expectation identity mismatch")
+
+    @classmethod
+    def capsule(cls, event, previous):
+        state = event["recovery_state"]
+        cls.exact(state, {"source_snapshot", "progress_by_item", "done_ids", "cancellation", "jobs_identity",
+                          "disposition", "settlement"}, "recovery_state")
+        cls.snapshot(state["source_snapshot"], event["admitted_fingerprints"])
+        progress, static = state["progress_by_item"], state["source_snapshot"]["expected_static"]
+        cls.exact(progress, event["admitted_fingerprints"], "progress_by_item")
+        for sid, record in progress.items():
+            cls.exact(record, {"run_id", "completed_roles"}, "progress record")
+            if record["run_id"] is not None:
+                cls.text(record["run_id"], "progress run id")
+            cls.strings(record["completed_roles"], "completed roles")
+            _bounded_result_assessment({}, static[sid] | {"run_id": record["run_id"], "completed_roles_before": record["completed_roles"]})
+        cls.strings(state["done_ids"], "done_ids")
+        complete = {sid for sid in progress if set(progress[sid]["completed_roles"]) == {r["role_id"] for r in static[sid]["roles"]}}
+        cls.require(set(state["done_ids"]).issubset(complete), "done item lacks complete roles")
+        cancel = cls.exact(state["cancellation"], {"cancelled", "cancel_reason"}, "cancellation")
+        cls.require(type(cancel["cancelled"]) is bool and cancel["cancel_reason"] in {None, "stop", "deadline"}
+                    and cancel["cancelled"] == (cancel["cancel_reason"] is not None), "invalid cancellation latch")
+        jobs = state["jobs_identity"]
+        if jobs is not None:
+            cls.exact(jobs, {"device", "inode"}, "jobs_identity")
+            for key in jobs:
+                cls.integer(jobs[key], "jobs " + key)
+        cls.require(jobs is not None, "published boundary lacks jobs identity")
+        disposition = cls.exact(state["disposition"], {"action", "reason", "outcome"}, "disposition")
+        cls.require(type(disposition["action"]) is str and disposition["action"] in {"continue", "done", "halt"}, "invalid disposition action")
+        # Reuse v1's closed reason/outcome domains without changing its decoder.
+        probe = {key: value for key, value in event.items() if key not in cls.FIELDS}
+        probe.update(schema_version=1, seq=0, prior_event_acknowledged=None, event="opened",
+                     controller_reason=disposition["reason"], terminal_outcome=disposition["outcome"])
+        _decode_cycle_receipt(_CycleJournal._line(probe))
+        cls.require(not cancel["cancelled"] or disposition["action"] == "halt", "cancelled boundary cannot continue")
+        if disposition["action"] != "halt":
+            cls.require(disposition["reason"] is None and disposition["outcome"] is None, "continuing disposition has halt reason")
+        else:
+            cls.require(disposition["reason"] is not None and disposition["outcome"] is not None, "halt lacks reason/outcome")
+        if previous is not None:
+            cls.require(state["source_snapshot"] == previous["source_snapshot"] and jobs == previous["jobs_identity"], "boundary baseline changed")
+            cls.require(not previous["cancellation"]["cancelled"] or cancel == previous["cancellation"], "cancellation latch cleared")
+            cls.require(set(previous["done_ids"]).issubset(state["done_ids"]), "done ids decreased")
+            for sid, old in previous["progress_by_item"].items():
+                new = progress[sid]
+                cls.require((old["run_id"] is None or new["run_id"] == old["run_id"])
+                            and set(old["completed_roles"]).issubset(new["completed_roles"]), "accepted progress decreased or changed run")
+        settlement = state["settlement"]
+        if event["event"] == "recovery_ready":
+            cls.require(previous is None and settlement is None and disposition == {"action": "continue", "reason": None, "outcome": None}
+                        and not cancel["cancelled"], "invalid initial recovery boundary")
+        elif event["event"] == "claim_settled":
+            cls.require(previous is not None, "settlement lacks initial boundary")
+            cls.exact(settlement, {"result", "claim", "trusted_expectation", "assessment"}, "settlement")
+            result, claim, expected, assessment = (settlement[key] for key in ("result", "claim", "trusted_expectation", "assessment"))
+            cls.exact(claim, {"claimed_by", "claimed_at", "pid", "operation"}, "settled claim")
+            cls.text(claim["claimed_by"], "claimed_by")
+            cls.text(claim["claimed_at"], "claimed_at")
+            cls.integer(claim["pid"], "claim pid")
+            cls.require(claim["pid"] > 0, "invalid claim pid")
+            operation = cls.exact(claim["operation"], {"operation_id", "source_type", "source_id", "title", "state", "ready", "blockers", "labels",
+                "target_repo", "execution_repo", "base_branch", "write_scope", "metadata", "work_item_context"}, "claim operation")
+            sid = event["source_id"]
+            cls.require(sid in progress and operation["source_id"] == sid and operation["operation_id"] == event["operation_id"]
+                        and operation["source_type"] == "atlas_work_item", "settlement source identity mismatch")
+            for key in ("title", "state", "target_repo", "execution_repo", "base_branch"):
+                cls.require(type(operation[key]) is str, "invalid claim operation string")
+            cls.require(operation["ready"] is True and operation["state"] in atlas_work_items.READY_STATES
+                        and operation["blockers"] == [] and type(operation["metadata"]) is dict
+                        and type(operation["work_item_context"]) is dict, "invalid ready claim operation")
+            for key in ("labels", "write_scope"):
+                cls.require(type(operation[key]) is list and all(type(value) is str and value.strip() for value in operation[key]), "invalid claim operation list")
+            cls.require(_cycle_guard_immutable(operation, state["source_snapshot"]["immutable_inputs"][sid]["depends_on"])
+                        == state["source_snapshot"]["immutable_inputs"][sid], "claim changed immutable operation")
+            old = previous["progress_by_item"][sid]
+            cls.require(expected == static[sid] | {"run_id": old["run_id"], "completed_roles_before": old["completed_roles"]}, "settlement expectation changed")
+            cls.require(atlas_work_items.content_hash(claim) == event["claim_key"]
+                        and atlas_work_items.content_hash(result) == event["result_sha256"] == event["stored_result_sha256"], "settlement digest mismatch")
+            cls.exact(assessment, {"decision", "reason", "new_completed_roles"}, "assessment")
+            if event["effects"]["launch"]["attempted"]:
+                computed = _bounded_result_assessment(result, expected)
+                evidence = result.get("evidence") if type(result) is dict else None
+                cls.require(type(evidence) is dict and evidence.get("invocation_completed") is True and evidence.get("termination_proved") is True
+                            and event["invocation_id"] == evidence.get("process_invocation_id"), "settlement lacks exact process completion proof")
+            else:
+                cls.require(result == {"status": "blocked", "returncode": 125, "summary": "Bounded supervisor did not launch this held claim.",
+                                       "evidence": {"supervisor_no_launch": True}}, "invalid no-launch result")
+                computed = {"decision": "stop", "reason": None, "new_completed_roles": []}
+            cls.require(assessment == computed, "settlement assessment mismatch")
+            wanted = copy.deepcopy(previous["progress_by_item"])
+            done = set(previous["done_ids"])
+            if assessment["decision"] in {"continue_candidate", "done_candidate"}:
+                wanted[sid] = {"run_id": result["evidence"]["team_run"]["run_id"], "completed_roles": sorted(result["evidence"]["completed_roles"])}
+                if assessment["decision"] == "done_candidate":
+                    done.add(sid)
+            cls.require(progress == wanted and done.issubset(state["done_ids"])
+                        and (set(state["done_ids"]) - done).issubset({item for item in progress if previous["progress_by_item"][item] == progress[item]
+                            and set(progress[item]["completed_roles"]) == {role["role_id"] for role in static[item]["roles"]}}), "settlement invents accepted progress")
+            cls.require(disposition["action"] == "halt" or disposition["action"] == {"continue_candidate": "continue", "done_candidate": "done"}.get(assessment["decision"]), "disposition contradicts assessment")
+        elif previous is not None:
+            cls.require(progress == previous["progress_by_item"] and settlement == previous["settlement"], "non-settlement boundary changed accepted progress")
+        if event["event"] in {"terminal", "closed"}:
+            if event["controller_reason"] == "completed" or event["terminal_outcome"] == "completed":
+                cls.require(set(state["done_ids"]) == set(progress), "completed terminal lacks every admitted done item")
+            cls.require(disposition == {"action": "halt", "reason": event["controller_reason"], "outcome": event["terminal_outcome"]}, "terminal capsule lacks full halt state")
+
+
+def _decode_cycle_receipt_v2(raw: bytes) -> list[dict]:
+    """Validate every canonical v2 row and its complete capsule/epoch lineage."""
+    check = _RecoveryProtocol
+    check.require(type(raw) is bytes and bool(raw) and raw.endswith(b"\n") and b"\r" not in raw, "invalid complete v2 JSONL receipt")
+    def pairs(values):
+        result = {}
+        for key, value in values:
+            check.require(key not in result, "duplicate v2 JSON key")
+            result[key] = value
+        return result
+    def constant(value):
+        raise ValueError("nonfinite v2 JSON number: " + value)
+    try:
+        events = [json.loads(line.decode("utf-8", errors="strict"), object_pairs_hook=pairs, parse_constant=constant) for line in raw[:-1].split(b"\n")]
+        check.require(all(type(event) is dict and check.FIELDS.issubset(event) for event in events), "missing v2 fields")
+        check.require(b"".join(_CycleJournal._line(event) for event in events) == raw, "v2 receipt bytes are not canonical")
+        projection, prefix = [], b""
+        for index, event in enumerate(events):
+            check.require(type(event["schema_version"]) is int and event["schema_version"] == 2, "unsupported v2 schema")
+            check.hex(event["controller_epoch"], {32}, "controller_epoch")
+            check.origin(event["origin"])
+            previous = events[index - 1] if index else None
+            if previous is not None:
+                check.require(event["origin"] == previous["origin"], "original boot, clock or pins path changed")
+            if event["event"] == "recovery_admitted":
+                check.require(previous is not None and event["controller_epoch"] not in {row["controller_epoch"] for row in events[:index]}
+                              and event["prior_event_acknowledged"] is None and event["old_tail_acknowledgment"] == "unknown"
+                              and event["revalidated_prefix_sha256"] == hashlib.sha256(prefix).hexdigest(), "invalid recovery epoch admission or prefix")
+            else:
+                check.require((event["prior_event_acknowledged"] is None if not index else
+                               type(event["prior_event_acknowledged"]) is int and event["prior_event_acknowledged"] == index - 1)
+                              and event["revalidated_prefix_sha256"] is None and event["old_tail_acknowledgment"] is None
+                              and (previous is None or event["controller_epoch"] == previous["controller_epoch"]), "invalid ordinary epoch or acknowledgment")
+            row = {key: value for key, value in event.items() if key not in check.FIELDS}
+            row.update(schema_version=1, prior_event_acknowledged=index - 1 if index else None)
+            row["event"] = {"recovery_ready": "opened", "recovery_admitted": "opened", "step_reserved": "step_started"}.get(event["event"], event["event"])
+            projection.append(row)
+            prefix += _CycleJournal._line(event)
+        _decode_cycle_receipt(b"".join(_CycleJournal._line(row) for row in projection))
+        virtual, capsule = [], None
+        for index, event in enumerate(events):
+            name, row = event["event"], copy.deepcopy(projection[index])
+            previous = events[index - 1] if index else None
+            if name in {"recovery_ready", "recovery_admitted"}:
+                check.require(previous is not None, "boundary cannot open history")
+                if name == "recovery_ready":
+                    check.require(previous["event"] == "opened", "recovery_ready must follow opened")
+                else:
+                    check.require(previous["event"] in {"recovery_ready", "claim_settled", "recovery_admitted"}
+                                  and previous["recovery_state"]["disposition"]["action"] in {"continue", "done"}
+                                  and not previous["unresolved"] and event["elapsed_seconds"] < event["limits"]["cycle_seconds"],
+                                  "recovery admission requires the exact safe unexpired tail")
+                    check.require(event["recovery_state"] == previous["recovery_state"], "readmission changed substantive capsule")
+                check.require(all(event[key] == previous[key] for key in _CycleJournal._PATCH if key not in {"event", "elapsed_seconds"}), "boundary changed substantive row state")
+            elif name == "step_reserved":
+                check.require(previous is not None and previous["event"] in {"recovery_ready", "claim_settled", "recovery_admitted", "claim_not_acquired"}, "invalid step reservation predecessor")
+                budget = {key: event["limits"][key] for key in ("max_steps", "max_claims", "max_roles", "role_max", "cycle_seconds")}
+                reservation = _bounded_budget_reduce(budget,
+                    {key: previous["counters"][key] for key in ("steps", "claims_reserved", "roles_reserved")}
+                    | {"cancelled": False, "cancel_reason": None}, {"kind": "step", "elapsed_seconds": 0, "stop_requested": False})
+                check.require(reservation["allowed"] and event["counters"] == {
+                    key: reservation["state"].get(key, previous["counters"][key]) for key in previous["counters"]}
+                    and all(event[key] == previous[key] for key in _CycleJournal._PATCH if key not in {"event", "elapsed_seconds", "counters"}),
+                    "step_reserved must charge once and retain settled observations")
+                virtual.append(row)
+            elif name == "step_started":
+                check.require(previous is not None and previous["event"] == "step_reserved"
+                              and event["counters"] == previous["counters"]
+                              and all(event[key] is None for key in _CycleJournal._IDENTITY)
+                              and event["effects"] == _CycleJournal._empty_effects() and not event["unresolved"]
+                              and event["controller_reason"] is None and event["terminal_outcome"] is None,
+                              "step_started must retain reservation and reset settled observations")
+                virtual[-1] = row
+            else:
+                check.require(name != "opened" or not virtual, "opened may only begin history")
+                if name in {"terminal", "closed"} and previous is not None:
+                    check.require(event["counters"] == previous["counters"], "terminal cannot invent an unreserved step")
+                _CycleJournal._transition(virtual, row)
+                virtual.append(row)
+            state = event["recovery_state"]
+            if name == "closed":
+                check.require(state == previous["recovery_state"], "closed must preserve terminal recovery capsule exactly")
+            if name in check.BOUNDARIES and (capsule is not None or name in {"recovery_ready", "claim_settled", "recovery_admitted"}):
+                check.capsule(event, capsule)
+                if name == "claim_settled":
+                    added = len(state["settlement"]["assessment"]["new_completed_roles"])
+                    check.require(event["counters"]["observed_completed_roles"] - previous["counters"]["observed_completed_roles"] == added, "observed role charge disagrees with assessment")
+                capsule = state
+            else:
+                check.require(state is None, "unexpected recovery capsule")
+            if event["source_id"] is not None:
+                check.require(capsule is not None and event["source_id"] in capsule["progress_by_item"]
+                              and event["operation_id"] == capsule["source_snapshot"]["immutable_inputs"][event["source_id"]]["operation_id"],
+                              "row source or operation is outside original admission")
+            if name == "step_reserved" and capsule is not None:
+                check.require(capsule["disposition"]["action"] != "halt" and not capsule["cancellation"]["cancelled"], "halted capsule cannot reserve work")
+        return copy.deepcopy(events)
+    except (UnicodeError, json.JSONDecodeError, TypeError, KeyError, AttributeError, RecursionError, OverflowError) as exc:
+        raise ValueError("invalid v2 receipt structure") from exc
+
+
+def _same_boot_recovery_elapsed(origin: dict, boot_id: str, monotonic: int | float, last_elapsed: int | float) -> int | float:
+    """Charge original same-boot elapsed time, including controller downtime."""
+    check = _RecoveryProtocol
+    check.origin(origin)
+    check.require(type(boot_id) is str and boot_id == origin["boot_id"], "recovery boot mismatch")
+    check.number(monotonic, "current monotonic")
+    check.number(last_elapsed, "last elapsed")
+    elapsed = monotonic - origin["entry_monotonic"]
+    check.number(elapsed, "recovered elapsed")
+    check.require(elapsed >= last_elapsed, "recovery clock moved backward")
+    return elapsed
+
+
+def _validate_recovery_candidate(raw: bytes, *, boot_id: str, monotonic: int | float) -> dict:
+    """Classify the exact tail; this result grants no source or execution authority."""
+    events = _decode_cycle_receipt_v2(raw)
+    tail = events[-1]
+    elapsed = _same_boot_recovery_elapsed(tail["origin"], boot_id, monotonic, tail["elapsed_seconds"])
+    name, state = tail["event"], tail["recovery_state"]
+    status, reason = "reconciliation_required", "unsafe_frontier"
+    if name in {"opened", "step_reserved", "step_started", "claim_not_acquired"}:
+        reason = "unsupported_frontier"
+    elif name in {"terminal", "closed"} and state is not None and not tail["unresolved"]:
+        status, reason = "report_only", "terminal"
+    elif name in {"recovery_ready", "claim_settled", "recovery_admitted"} and state is not None and not tail["unresolved"]:
+        status, reason = (("report_only", "halt") if state["disposition"]["action"] == "halt"
+                          else ("continuation_candidate", None))
+    if status == "continuation_candidate" and elapsed >= tail["limits"]["cycle_seconds"]:
+        status, reason = "report_only", "deadline"
+    return {"status": status, "reason": reason, "cycle_id": tail["cycle_id"], "controller_epoch": tail["controller_epoch"],
+            "frontier": name, "seq": tail["seq"], "prefix_sha256": hashlib.sha256(raw).hexdigest(),
+            "old_tail_acknowledgment": "unknown", "origin": copy.deepcopy(tail["origin"]),
+            "limits": copy.deepcopy(tail["limits"]), "counters": copy.deepcopy(tail["counters"]),
+            "elapsed_seconds": elapsed, "recovery_state": copy.deepcopy(state)}
+
+
 class _CycleJournal:
     """Durable local receipt writer; successful returns alone acknowledge writes."""
     _PATCH = {"event", "elapsed_seconds", "counters", "operation_id", "source_id", "claim_key",
@@ -828,6 +1218,16 @@ class _CycleJournal:
 
     def __init__(self, queue_path: str, pins: dict, pins_raw_sha256: str, limits: dict, *,
                  cycle_id: str, acknowledged_closures: dict):
+        self._initialize_state(queue_path, pins, pins_raw_sha256, limits,
+                               cycle_id=cycle_id, acknowledged_closures=acknowledged_closures)
+        probe = {"event": "opened", "elapsed_seconds": 0, "counters": dict.fromkeys(
+            ("steps", "claims_reserved", "roles_reserved", "observed_completed_roles"), 0),
+            **dict.fromkeys(self._IDENTITY), "effects": self._empty_effects(), "controller_reason": None,
+            "terminal_outcome": None, "unresolved": False}
+        _decode_cycle_receipt(self._line(self._event(probe, [])))
+
+    def _initialize_state(self, queue_path: str, pins: dict, pins_raw_sha256: str, limits: dict, *,
+                          cycle_id: str, acknowledged_closures: dict) -> None:
         self._pins = _decode_cycle_pins(self._line(pins)[:-1])
         if queue_path != self._pins["queue_path"] or type(acknowledged_closures) is not dict:
             raise ValueError("journal queue or closure custody mismatch")
@@ -844,11 +1244,6 @@ class _CycleJournal:
         self._directory = self._lock = None
         self._events, self._raw = [], b""
         self._opened = self._closed = self._poisoned = self._released = self._started = False
-        probe = {"event": "opened", "elapsed_seconds": 0, "counters": dict.fromkeys(
-            ("steps", "claims_reserved", "roles_reserved", "observed_completed_roles"), 0),
-            **dict.fromkeys(self._IDENTITY), "effects": self._empty_effects(), "controller_reason": None,
-            "terminal_outcome": None, "unresolved": False}
-        _decode_cycle_receipt(self._line(self._event(probe, [])))
 
     @staticmethod
     def _line(value: dict) -> bytes:
@@ -993,6 +1388,18 @@ class _CycleJournal:
             require(not current["unresolved"] and current["controller_reason"] is None
                 and current["terminal_outcome"] is None, "nonterminal event contains terminal assessment")
 
+    def _decode_history(self, raw: bytes) -> list[dict]:
+        return _decode_cycle_receipt(raw)
+
+    def _validate_transition(self, events: list[dict], current: dict) -> None:
+        self._transition(events, current)
+
+    def _receipt_access(self) -> int:
+        return os.O_WRONLY
+
+    def _before_append(self, patch: dict, *, creation=False) -> None:
+        pass
+
     def _usable(self):
         if os.getpid() != self._pid or self._poisoned or self._released or self._closed:
             raise ValueError("journal is poisoned, closed, released or inherited")
@@ -1069,11 +1476,11 @@ class _CycleJournal:
             if re.fullmatch("[0-9a-f]{32}\\.jsonl", name) is None:
                 raise ValueError("unrecognized queue-state entry")
             raw = self._read_regular(self._directory, name)
-            events = _decode_cycle_receipt(raw)
+            events = self._decode_history(raw)
             if raw != b"".join(self._line(event) for event in events):
                 raise ValueError("receipt bytes are not canonical")
             for index, event in enumerate(events):
-                self._transition(events[:index], event)
+                self._validate_transition(events[:index], event)
             last = events[-1]
             key = (self._owned["queue_key"], name[:-6])
             if (last["event"] != "closed" or last["unresolved"] or last["queue_path"] != self._owned["queue_path"]
@@ -1088,8 +1495,8 @@ class _CycleJournal:
         self._started = True
         try:
             event = self._event(open_patch, [])
-            _decode_cycle_receipt(self._line(event))
-            self._transition([], event)
+            self._decode_history(self._line(event))
+            self._validate_transition([], event)
             # Each ancestor is opened individually without following a link.
             parent = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             self._fds.append(parent)
@@ -1114,7 +1521,7 @@ class _CycleJournal:
             # Reobserve the replaceable queue after lock acquisition, without
             # binding its inode as the durable queue identity.
             self._inspect_queue(parent, components[-1])
-            fd = os.open(self._owned["cycle_id"] + ".jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT
+            fd = os.open(self._owned["cycle_id"] + ".jsonl", self._receipt_access() | os.O_APPEND | os.O_CREAT
                          | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=self._directory)
             try:
                 self._regular(fd)
@@ -1133,10 +1540,11 @@ class _CycleJournal:
         if not self._opened:
             raise ValueError("journal has not opened")
         try:
+            self._before_append(patch, creation=creation)
             event = self._event(patch, self._events)
             line = self._line(event)
-            _decode_cycle_receipt(self._raw + line)
-            self._transition(self._events, event)
+            self._decode_history(self._raw + line)
+            self._validate_transition(self._events, event)
             if event["source_id"] is not None and (event["source_id"] not in self._owned["admitted_fingerprints"]
                 or event["operation_id"] != self._operations[event["source_id"]]):
                 raise ValueError("receipt operation is outside admitted identity")
@@ -1196,8 +1604,332 @@ class _CycleJournal:
             raise error
 
 
+class _LockedCycleRecoveryCandidate:
+    """Move-only descriptor custody and copied untrusted history; never a seed."""
+    _regular = _CycleJournal._regular
+    release = _CycleJournal.release
+
+    def __init__(self):
+        self._pid = os.getpid()
+        self._fds, self._links = [], []
+        self._stream = self._lock = self._directory = self._receipt = self._jobs = None
+        self._released = self._poisoned = self._transferred = False
+        self._raw, self._events = b"", []
+
+    def _usable(self):
+        if os.getpid() != self._pid or self._released or self._poisoned or self._transferred:
+            raise ValueError("recovery custody is released, transferred, poisoned or inherited")
+
+    @staticmethod
+    def _identity(value):
+        return value.st_dev, value.st_ino
+
+    def _remember(self, parent, name, fd, directory):
+        self._links.append((parent, name, fd, directory, self._identity(os.fstat(fd))))
+
+    def _open_directory(self, parent, name):
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        self._fds.append(fd)
+        self._remember(parent, name, fd, True)
+        return fd
+
+    def _read_held(self):
+        self._regular(self._receipt)
+        chunks, offset = [], 0
+        while True:
+            chunk = os.pread(self._receipt, 65536, offset)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+            offset += len(chunk)
+
+    def _verify(self):
+        try:
+            self._verify_held()
+        except Exception:
+            self._poisoned = True
+            raise
+
+    def _verify_held(self):
+        import stat
+        self._usable()
+        for parent, name, fd, directory, identity in self._links:
+            held = os.fstat(fd)
+            named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            valid_type = stat.S_ISDIR if directory else stat.S_ISREG
+            if (not valid_type(held.st_mode) or not valid_type(named.st_mode)
+                or self._identity(held) != identity or self._identity(named) != identity
+                or (not directory and (held.st_nlink != 1 or named.st_nlink != 1))):
+                raise ValueError("held recovery identity changed")
+        if set(os.listdir(self._directory)) != self._expected_names or self._read_held() != self._raw:
+            raise ValueError("held recovery names or exact raw prefix changed")
+        # The store replaces the queue inode. Check its current canonical path
+        # and regular-file type, never bind that replaceable inode as authority.
+        fd = os.open(self._queue_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self._queue_parent)
+        try:
+            self._regular(fd)
+        finally:
+            os.close(fd)
+
+    def snapshot(self) -> dict:
+        return copy.deepcopy({"queue_path": self._queue_path, "queue_key": self._queue_key,
+            "cycle_id": self._cycle_id, "raw": self._raw, "prefix_sha256": hashlib.sha256(self._raw).hexdigest(),
+            "events": self._events, "tail": self._events[-1], "jobs_identity": self._jobs_identity,
+            "held_identities": self._observed_identities, "old_tail_acknowledgment": "unknown"})
+
+    @classmethod
+    def acquire(cls, queue_path: str, cycle_id: str):
+        import fcntl
+        _RecoveryProtocol.path(queue_path)
+        _RecoveryProtocol.hex(cycle_id, {32}, "cycle_id")
+        owner = cls()
+        owner._queue_path, owner._cycle_id = queue_path, cycle_id
+        owner._queue_key = hashlib.sha256(queue_path.encode("utf-8")).hexdigest()
+        try:
+            parent = owner._open_directory(None, "/")
+            components = queue_path.split("/")[1:]
+            for name in components[:-1]:
+                parent = owner._open_directory(parent, name)
+            owner._queue_parent, owner._queue_name = parent, components[-1]
+            state = owner._open_directory(parent, ".atlas-supervisor")
+            owner._directory = owner._open_directory(state, owner._queue_key)
+            owner._lock = os.open("controller.lock", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=owner._directory)
+            owner._regular(owner._lock)
+            owner._remember(owner._directory, "controller.lock", owner._lock, False)
+            fcntl.flock(owner._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            owner._expected_names = {"controller.lock", cycle_id + ".jsonl", cycle_id + ".jobs"}
+            if set(os.listdir(owner._directory)) != owner._expected_names:
+                raise ValueError("selected recovery history/root is missing or has unsupported siblings")
+            owner._receipt = os.open(cycle_id + ".jsonl", os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                     dir_fd=owner._directory)
+            owner._fds.append(owner._receipt)
+            owner._regular(owner._receipt)
+            owner._remember(owner._directory, cycle_id + ".jsonl", owner._receipt, False)
+            owner._raw = owner._read_held()
+            owner._events = _decode_cycle_receipt_v2(owner._raw)
+            tail = owner._events[-1]
+            if tail["queue_path"] != queue_path or tail["queue_key"] != owner._queue_key or tail["cycle_id"] != cycle_id:
+                raise ValueError("selected recovery receipt identity mismatch")
+            owner._jobs = owner._open_directory(owner._directory, cycle_id + ".jobs")
+            identity = os.fstat(owner._jobs)
+            owner._jobs_identity = {"device": identity.st_dev, "inode": identity.st_ino}
+            capsules = [row["recovery_state"] for row in owner._events if row["recovery_state"] is not None]
+            if not capsules or any(state["jobs_identity"] != owner._jobs_identity for state in capsules):
+                raise ValueError("recovery root lacks its exact published identity")
+            owner._verify()
+            owner._observed_identities = [{"name": name, "directory": directory, "device": identity[0], "inode": identity[1]}
+                                         for _, name, _, directory, identity in owner._links]
+            return owner
+        except Exception:
+            owner._poisoned = True
+            owner.release()
+            raise
+
+
+class _RecoverableCycleJournal(_CycleJournal):
+    """V2 storage custody; fresh admission still requires the caller's live guard."""
+    _PATCH = _CycleJournal._PATCH | {"recovery_state"}
+    _identity = staticmethod(_LockedCycleRecoveryCandidate._identity)
+    _remember = _LockedCycleRecoveryCandidate._remember
+    _read_held = _LockedCycleRecoveryCandidate._read_held
+    _verify = _LockedCycleRecoveryCandidate._verify
+    _verify_held = _LockedCycleRecoveryCandidate._verify_held
+
+    def __init__(self, queue_path: str, pins: dict, pins_raw_sha256: str, limits: dict, *,
+                 cycle_id: str, acknowledged_closures: dict, controller_epoch: str, origin: dict):
+        self._initialize_state(queue_path, pins, pins_raw_sha256, limits,
+                               cycle_id=cycle_id, acknowledged_closures=acknowledged_closures)
+        _RecoveryProtocol.hex(controller_epoch, {32}, "controller_epoch")
+        _RecoveryProtocol.origin(origin)
+        self._owned.update(schema_version=2, controller_epoch=controller_epoch, origin=copy.deepcopy(origin))
+        self._awaiting_recovery = self._admitting = self._publishing_ready = self._jobs_attempted = self._recovered = False
+        self._links, self._jobs, self._receipt = [], None, None
+        self._owner_token = object()
+        self._local_recovery_ack = self._recovery_prefix_sha256 = None
+        probe = {"event": "opened", "elapsed_seconds": 0, "counters": dict.fromkeys(
+            ("steps", "claims_reserved", "roles_reserved", "observed_completed_roles"), 0),
+            **dict.fromkeys(self._IDENTITY), "effects": self._empty_effects(), "controller_reason": None,
+            "terminal_outcome": None, "unresolved": False, "recovery_state": None}
+        self._decode_history(self._line(self._event(probe, [])))
+
+    def _decode_history(self, raw: bytes) -> list[dict]:
+        return _decode_cycle_receipt_v2(raw)
+
+    def _validate_transition(self, events: list[dict], current: dict) -> None:
+        # The v2 full-history decoder already validates every transition.
+        pass
+
+    def _receipt_access(self) -> int:
+        return os.O_RDWR
+
+    def _event(self, patch: dict, events: list) -> dict:
+        if type(patch) is not dict or set(patch) != self._PATCH:
+            raise ValueError("v2 journal requires adapter fields plus recovery_state only")
+        admitted = patch["event"] == "recovery_admitted" and self._admitting
+        return copy.deepcopy(patch) | copy.deepcopy(self._owned) | {
+            "seq": len(events), "prior_event_acknowledged": None if admitted or not events else len(events) - 1,
+            "revalidated_prefix_sha256": hashlib.sha256(self._raw).hexdigest() if admitted else None,
+            "old_tail_acknowledgment": "unknown" if admitted else None}
+
+    def _capture_fresh_custody(self):
+        components = self._owned["queue_path"].split("/")[1:]
+        self._queue_parent, self._queue_name = self._fds[-3], components[-1]
+        names = ["/", *components[:-1], ".atlas-supervisor", self._owned["queue_key"]]
+        parent = None
+        for fd, name in zip(self._fds, names):
+            self._remember(parent, name, fd, True)
+            parent = fd
+        self._receipt = self._stream.fileno()
+        self._remember(self._directory, "controller.lock", self._lock, False)
+        self._remember(self._directory, self._owned["cycle_id"] + ".jsonl", self._receipt, False)
+        self._expected_names.add(self._owned["cycle_id"] + ".jsonl")
+
+    def _inspect_history(self):
+        names = set(os.listdir(self._directory))
+        super()._inspect_history()
+        if set(os.listdir(self._directory)) != names:
+            raise ValueError("history membership changed during validation")
+        self._expected_names = names
+
+    def _before_append(self, patch: dict, *, creation=False) -> None:
+        if creation:
+            self._capture_fresh_custody()
+        if self._awaiting_recovery and not self._admitting:
+            raise ValueError("loaded history has no fresh recovery acknowledgment")
+        name = patch.get("event") if type(patch) is dict else None
+        if name == "recovery_admitted" and not self._admitting:
+            raise ValueError("recovery admission belongs to its lifecycle method")
+        if name == "recovery_ready" and not self._publishing_ready:
+            raise ValueError("recovery readiness belongs to root initialization")
+        self._verify()
+
+    @classmethod
+    def acquire_for_recovery(cls, queue_path: str, cycle_id: str) -> _LockedCycleRecoveryCandidate:
+        return _LockedCycleRecoveryCandidate.acquire(queue_path, cycle_id)
+
+    @staticmethod
+    def _continuable_tail(tail):
+        state = tail["recovery_state"]
+        return (tail["event"] in {"recovery_ready", "claim_settled", "recovery_admitted"}
+                and state is not None and state["disposition"]["action"] in {"continue", "done"}
+                and not state["cancellation"]["cancelled"] and not tail["unresolved"])
+
+    @classmethod
+    def from_recovery_candidate(cls, candidate: _LockedCycleRecoveryCandidate, pins: dict,
+                                pins_raw_sha256: str, limits: dict, *, controller_epoch: str,
+                                acknowledged_closures: dict):
+        if type(candidate) is not _LockedCycleRecoveryCandidate:
+            raise ValueError("recovery requires the exact descriptor owner")
+        candidate._usable()
+        candidate._verify()
+        tail = candidate._events[-1]
+        # Storage adoption also supports held read-only inspection of refused
+        # tails. Only acknowledge_recovery may admit a continuing frontier.
+        journal = cls(candidate._queue_path, pins, pins_raw_sha256, limits, cycle_id=candidate._cycle_id,
+                      acknowledged_closures=acknowledged_closures, controller_epoch=controller_epoch, origin=tail["origin"])
+        for key in ("queue_path", "queue_key", "cycle_id", "initialization_ack", "pins_sha256", "admitted_fingerprints", "limits"):
+            if journal._owned[key] != tail[key]:
+                raise ValueError("original journal pins, admission or limits disagree")
+        if controller_epoch in {row["controller_epoch"] for row in candidate._events}:
+            raise ValueError("recovery epoch must be fresh")
+        journal._events, journal._raw = copy.deepcopy(candidate._events), candidate._raw
+        journal._recovery_prefix_sha256 = hashlib.sha256(candidate._raw).hexdigest()
+        journal._opened = journal._started = journal._recovered = journal._awaiting_recovery = True
+        # closefd=False keeps ownership in the raw descriptor bundle, including
+        # if wrapping fails. Nothing below reopens the receipt or releases lock.
+        stream = os.fdopen(candidate._receipt, "ab", buffering=0, closefd=False)
+        journal._stream = stream
+        journal._fds, journal._lock = candidate._fds, candidate._lock
+        for key in ("_directory", "_receipt", "_jobs", "_links", "_queue_parent", "_queue_name", "_expected_names"):
+            setattr(journal, key, getattr(candidate, key))
+        candidate._fds, candidate._links, candidate._lock = [], [], None
+        candidate._stream = candidate._receipt = candidate._jobs = None
+        candidate._transferred = candidate._released = True
+        return journal
+
+    def recovery_evidence(self) -> dict:
+        self._verify()
+        return {"owner_token": self._owner_token, "raw": self._raw, "tail": copy.deepcopy(self._events[-1]),
+            "events": copy.deepcopy(self._events), "queue_path": self._owned["queue_path"], "cycle_id": self._owned["cycle_id"],
+            "controller_epoch": self._owned["controller_epoch"], "prefix_sha256": hashlib.sha256(self._raw).hexdigest(),
+            "revalidated_prefix_sha256": self._recovery_prefix_sha256,
+            "local_recovery_ack": None if self._local_recovery_ack is None else dict(self._local_recovery_ack),
+            "old_tail_acknowledgment": "unknown", "held_identities": [
+                {"name": name, "directory": directory, "device": identity[0], "inode": identity[1]}
+                for _, name, _, directory, identity in self._links]}
+
+    def owned_jobs_identity(self) -> dict:
+        """Copy the healthy held root identity, independent of the current row."""
+        self._verify()
+        if self._jobs is None:
+            raise ValueError("journal has no held jobs root")
+        value = os.fstat(self._jobs)
+        return {"device": value.st_dev, "inode": value.st_ino}
+
+    def acknowledge_recovery(self, recovery_patch: dict, *, expected_prefix_sha256: str) -> None:
+        self._usable()
+        try:
+            if (type(recovery_patch) is not dict or not self._awaiting_recovery or self._local_recovery_ack is not None
+                or not self._continuable_tail(self._events[-1]) or recovery_patch.get("event") != "recovery_admitted"
+                or expected_prefix_sha256 != hashlib.sha256(self._raw).hexdigest()):
+                raise ValueError("recovery admission lacks its exact unacknowledged prefix")
+            self._inspect_queue(self._queue_parent, self._queue_name)
+            self._admitting = True
+            self._append(recovery_patch)
+            self._local_recovery_ack = {"owner_token": self._owner_token, "controller_epoch": self._owned["controller_epoch"],
+                "seq": self._events[-1]["seq"], "revalidated_prefix_sha256": expected_prefix_sha256,
+                "acknowledged_prefix_sha256": hashlib.sha256(self._raw).hexdigest()}
+            self._awaiting_recovery = False
+        except Exception:
+            self._poisoned = True
+            raise
+        finally:
+            self._admitting = False
+
+    def initialize_jobs_and_ready(self, ready_patch: dict) -> tuple[int, int]:
+        self._usable()
+        try:
+            if (self._recovered or self._jobs_attempted or not self._opened or self._events[-1]["event"] != "opened"
+                or type(ready_patch) is not dict or ready_patch.get("event") != "recovery_ready"):
+                raise ValueError("jobs readiness requires one freshly opened cycle")
+            self._jobs_attempted = True
+            ready = copy.deepcopy(ready_patch)
+            if ready["recovery_state"]["jobs_identity"] is not None:
+                raise ValueError("jobs identity is journal-owned")
+            # Validate the proposed complete capsule before creating any root.
+            ready["recovery_state"]["jobs_identity"] = {"device": 0, "inode": 0}
+            self._decode_history(self._raw + self._line(self._event(ready, self._events)))
+            self._verify()
+            name = self._owned["cycle_id"] + ".jobs"
+            os.mkdir(name, mode=0o700, dir_fd=self._directory)
+            self._jobs = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self._directory)
+            self._fds.append(self._jobs)
+            value = os.fstat(self._jobs)
+            self._remember(self._directory, name, self._jobs, True)
+            self._expected_names.add(name)
+            os.fsync(self._jobs)
+            os.fsync(self._directory)
+            ready["recovery_state"]["jobs_identity"] = {"device": value.st_dev, "inode": value.st_ino}
+            self._publishing_ready = True
+            self._append(ready)
+            return value.st_dev, value.st_ino
+        except Exception:
+            self._poisoned = True
+            raise
+        finally:
+            self._publishing_ready = False
+
+    def append(self, patch: dict) -> None:
+        if type(patch) is dict and patch.get("event") in {"opened", "closed", "recovery_ready", "recovery_admitted"}:
+            self._poisoned = True
+            raise ValueError("v2 lifecycle event requires its owning method")
+        self._append(patch)
+
+
+
 def _run_bounded_cycle(inputs: dict, *, provider, worker_factory, monotonic,
-                       cancellation, journal, guard) -> dict:
+                       cancellation, journal, guard, recovery_seed=None,
+                       recovery_capsule_factory=None) -> dict:
     """Run one private finite cycle through acknowledged public seams only.
 
     The journal owns durability. The guard owns source observations and trusted
@@ -1217,6 +1949,8 @@ def _run_bounded_cycle(inputs: dict, *, provider, worker_factory, monotonic,
     healthy = True
     unresolved = False
     outcome, failure, witness = "blocked", None, None
+    recoverable = type(journal) is _RecoverableCycleJournal
+    accepted_capsule = None
     accepted_progress: dict = {}
     done_ids: set[str] = set()
     identities = {key: None for key in ("operation_id", "source_id", "claim_key",
@@ -1279,6 +2013,13 @@ def _run_bounded_cycle(inputs: dict, *, provider, worker_factory, monotonic,
         decision = _bounded_budget_reduce(budget, state, {
             "kind": kind, "elapsed_seconds": elapsed, "stop_requested": state["cancelled"],
         })
+        if recoverable and kind == "step" and decision["allowed"]:
+            # The proposed charge must be acknowledged before volatile install
+            # and before a guard may observe the next step.
+            proposed = patch("step_reserved")
+            proposed["counters"].update({key: decision["state"][key]
+                for key in ("steps", "claims_reserved", "roles_reserved")})
+            append_patch(proposed)
         state = decision["state"]
         return decision
 
@@ -1290,17 +2031,33 @@ def _run_bounded_cycle(inputs: dict, *, provider, worker_factory, monotonic,
 
     def patch(event: str, reason: str | None = None, terminal: str | None = None) -> dict:
         sample()
-        return {"event": event, "elapsed_seconds": elapsed, "counters": counters(),
-                **copy.deepcopy(identities), "effects": copy.deepcopy(effects),
-                "controller_reason": reason, "terminal_outcome": terminal, "unresolved": unresolved}
+        row = {"event": event, "elapsed_seconds": elapsed, "counters": counters(),
+               **copy.deepcopy(identities), "effects": copy.deepcopy(effects),
+               "controller_reason": reason, "terminal_outcome": terminal, "unresolved": unresolved}
+        if recoverable:
+            row["recovery_state"] = None
+            if event == "terminal" and accepted_capsule is not None:
+                row["recovery_state"] = capsule(accepted_progress, done_ids,
+                    {"action": "halt", "reason": reason, "outcome": terminal}, accepted_capsule["settlement"])
+        return row
 
-    def emit(event: str) -> None:
+    def capsule(candidate_progress, candidate_done, disposition, settlement):
+        result = copy.deepcopy(accepted_capsule)
+        result.update(progress_by_item=copy.deepcopy(candidate_progress), done_ids=sorted(candidate_done),
+            cancellation={key: state[key] for key in ("cancelled", "cancel_reason")},
+            disposition=copy.deepcopy(disposition), settlement=copy.deepcopy(settlement))
+        return result
+
+    def append_patch(row: dict) -> None:
         nonlocal healthy
         try:
-            journal.append(patch(event))
+            journal.append(row)
         except Exception:
             healthy = False
             stop("receipt_unknown", uncertain=True)
+
+    def emit(event: str) -> None:
+        append_patch(patch(event))
 
     def restore_progress() -> None:
         progress.clear()
@@ -1409,34 +2166,81 @@ def _run_bounded_cycle(inputs: dict, *, provider, worker_factory, monotonic,
             raise ValueError("invalid admitted IDs")
         admitted_set = set(admitted)
         progress = inputs["progress_by_item"]
-        if type(progress) is not dict or progress:
-            raise ValueError("cycle progress must be an initially empty shared map")
+        if type(progress) is not dict or (recovery_seed is None and progress):
+            raise ValueError("fresh cycle requires an empty mutable progress map")
+        if (not recoverable and (recovery_seed is not None or recovery_capsule_factory is not None)):
+            raise ValueError("recovery seams require the v2 journal")
+        if recoverable and recovery_seed is None and not callable(recovery_capsule_factory):
+            raise ValueError("fresh v2 cycle requires an explicit capsule factory")
+
         try:
-            frame, error = observe("entry")
-            problem = drift(frame, error)
-            if problem:
-                restore_progress()
-                stop(*problem)
-            if set(progress) != admitted_set:
-                restore_progress()
-                stop("invalid_result")
-            for record in progress.values():
-                if (type(record) is not dict or set(record) != {"run_id", "completed_roles"}
-                    or (record["run_id"] is not None and (type(record["run_id"]) is not str or not record["run_id"].strip()))
-                    or type(record["completed_roles"]) is not list
-                    or any(type(v) is not str or not v.strip() for v in record["completed_roles"])
-                    or record["completed_roles"] != sorted(set(record["completed_roles"]))
-                    or (record["run_id"] is None and record["completed_roles"])):
+            if recovery_seed is not None:
+                restored = _consume_recovery_seed(recovery_seed, inputs, journal=journal)
+                state = {key: restored["counters"][key] for key in ("steps", "claims_reserved", "roles_reserved")}
+                state.update(restored["capsule"]["cancellation"])
+                observed, elapsed = restored["counters"]["observed_completed_roles"], restored["elapsed_seconds"]
+                accepted_capsule = copy.deepcopy(restored["capsule"])
+                accepted_progress = copy.deepcopy(accepted_capsule["progress_by_item"])
+                done_ids = set(accepted_capsule["done_ids"])
+                identities = {key: copy.deepcopy(restored["tail_patch"][key]) for key in identities}
+                effects = copy.deepcopy(restored["tail_patch"]["effects"])
+                opened = True
+            else:
+                frame, error = observe("entry")
+                problem = drift(frame, error)
+                if problem:
+                    restore_progress()
+                    stop(*problem)
+                if set(progress) != admitted_set:
                     restore_progress()
                     stop("invalid_result")
-            accepted_progress = copy.deepcopy(progress)
-            try:
-                journal.acquire_and_open(patch("opened"))
-                opened = True
-            except Exception:
-                healthy = False
-                stop("receipt_unknown", uncertain=True)
-
+                for record in progress.values():
+                    if (type(record) is not dict or set(record) != {"run_id", "completed_roles"}
+                        or (record["run_id"] is not None and (type(record["run_id"]) is not str or not record["run_id"].strip()))
+                        or type(record["completed_roles"]) is not list
+                        or any(type(role) is not str or not role.strip() for role in record["completed_roles"])
+                        or record["completed_roles"] != sorted(set(record["completed_roles"]))
+                        or (record["completed_roles"] and record["run_id"] is None)):
+                        restore_progress()
+                        stop("invalid_result")
+                accepted_progress = copy.deepcopy(progress)
+                try:
+                    journal.acquire_and_open(patch("opened"))
+                    opened = True
+                except Exception:
+                    healthy = False
+                    stop("receipt_unknown", uncertain=True)
+                if recoverable:
+                    if not check():
+                        stop(*stop_observation())
+                    wanted = {"progress_by_item": copy.deepcopy(accepted_progress), "done_ids": sorted(done_ids),
+                        "cancellation": {key: state[key] for key in ("cancelled", "cancel_reason")},
+                        "disposition": {"action": "continue", "reason": None, "outcome": None}, "settlement": None}
+                    try:
+                        proposed = copy.deepcopy(recovery_capsule_factory(**copy.deepcopy(wanted)))
+                        if (type(proposed) is not dict or set(proposed) != set(wanted) | {"source_snapshot", "jobs_identity"}
+                            or proposed["jobs_identity"] is not None
+                            or any(_CycleJournal._line(proposed[key]) != _CycleJournal._line(value) for key, value in wanted.items())):
+                            raise ValueError("factory changed adapter-owned capsule fields")
+                        _RecoveryProtocol.snapshot(proposed["source_snapshot"],
+                            journal.recovery_evidence()["tail"]["admitted_fingerprints"])
+                        if progress != accepted_progress:
+                            raise ValueError("factory changed live progress")
+                    except Exception:
+                        restore_progress()
+                        stop("invalid_result")
+                    # A callback may take time or trigger stop. No root is
+                    # published until the ordinary stop/deadline check passes.
+                    if not check():
+                        stop(*stop_observation())
+                    ready = patch("recovery_ready") | {"recovery_state": proposed}
+                    try:
+                        journal.initialize_jobs_and_ready(ready)
+                        proposed["jobs_identity"] = journal.owned_jobs_identity()
+                    except Exception:
+                        healthy = False
+                        stop("receipt_unknown", uncertain=True)
+                    accepted_capsule = copy.deepcopy(proposed)
             while True:
                 decision = reserve("step")
                 if not decision["allowed"]:
@@ -1650,7 +2454,34 @@ def _run_bounded_cycle(inputs: dict, *, provider, worker_factory, monotonic,
                     if len(assessment["new_completed_roles"]) > allowance:
                         assessment = {"decision": "stop", "reason": "invalid_result", "new_completed_roles": []}
                     observed += len(assessment["new_completed_roles"])
-                emit("claim_settled")
+                candidate_progress, candidate_done = copy.deepcopy(accepted_progress), set(done_ids)
+                if recoverable:
+                    # Compute the complete accepted candidate before publishing
+                    # it. A lost append return never installs volatile progress.
+                    if not no_launch and _bounded_result_assessment(original, held_frame["trusted_expectation"]) != assessment:
+                        stop("invalid_result", uncertain=True)
+                    if assessment["decision"] in {"continue_candidate", "done_candidate"}:
+                        run = original["evidence"]["team_run"]
+                        candidate_progress[held.source_id] = {"run_id": run["run_id"],
+                            "completed_roles": sorted(original["evidence"]["completed_roles"])}
+                        if assessment["decision"] == "done_candidate":
+                            candidate_done.add(held.source_id)
+                    if assessment["decision"] == "continue_candidate" and not fresh.ready and not problem:
+                        problem = ("queue_disagreement", "blocked")
+                    if not check() and not problem:
+                        problem = stop_observation()
+                    halt = problem or ((assessment["reason"] or "blocked",
+                        "failed" if assessment["reason"] == "failed" else "blocked") if assessment["decision"] == "stop" else None)
+                    disposition = ({"action": "halt", "reason": halt[0], "outcome": halt[1]} if halt else {
+                        "action": "done" if assessment["decision"] == "done_candidate" else "continue", "reason": None, "outcome": None})
+                    settled = capsule(candidate_progress, candidate_done, disposition,
+                        {"result": original, "claim": claim, "trusted_expectation": before_claim_frame["trusted_expectation"], "assessment": assessment})
+                    append_patch(patch("claim_settled") | {"recovery_state": settled})
+                    accepted_capsule = copy.deepcopy(settled)
+                    accepted_progress, done_ids = candidate_progress, candidate_done
+                    restore_progress()
+                else:
+                    emit("claim_settled")
                 if not check() and not problem:
                     problem = stop_observation()
                 if problem:
@@ -1661,12 +2492,13 @@ def _run_bounded_cycle(inputs: dict, *, provider, worker_factory, monotonic,
                     stop("queue_disagreement")
                 # The acknowledged claim_settled event precedes this only
                 # accepted progress update. No result envelope can reset it.
-                run = original["evidence"]["team_run"]
-                updated = {"run_id": run["run_id"], "completed_roles": sorted(original["evidence"]["completed_roles"])}
-                accepted_progress[held.source_id] = copy.deepcopy(updated)
-                progress[held.source_id] = copy.deepcopy(updated)
-                if assessment["decision"] == "done_candidate":
-                    done_ids.add(held.source_id)
+                if not recoverable:
+                    run = original["evidence"]["team_run"]
+                    updated = {"run_id": run["run_id"], "completed_roles": sorted(original["evidence"]["completed_roles"])}
+                    accepted_progress[held.source_id] = copy.deepcopy(updated)
+                    progress[held.source_id] = copy.deepcopy(updated)
+                    if assessment["decision"] == "done_candidate":
+                        done_ids.add(held.source_id)
         except CycleStop as exc:
             outcome, failure, unresolved = exc.outcome, exc.reason, exc.uncertain
 
@@ -2274,6 +3106,299 @@ def _observe_cycle_inputs(pins: dict, frozen: dict, checkpoint: str, operation: 
         return copy.deepcopy(frame)
     except (ValueError, TypeError, KeyError, AttributeError, OSError, subprocess.SubprocessError, UnicodeError, RecursionError):
         return {"changed": True, "reason": reason, "head_changed": frame["head_changed"], "trusted_expectation": None}
+
+
+class _CycleRecoverySeed:
+    """Private, process-local sealed state. No live guard or adapter is mutated."""
+    __slots__ = ("_payload", "_owner", "_journal", "_pid", "_consumed", "_cancellation")
+    _SEAL = object()
+
+    def __init__(self, payload: dict, owner, journal, cancellation, *, seal):
+        if seal is not self._SEAL:
+            raise ValueError("recovery seed requires staged validation")
+        self._payload = _CycleJournal._line(payload)
+        self._owner, self._journal, self._cancellation = owner, journal, cancellation
+        self._pid, self._consumed = os.getpid(), False
+
+    def admission_patch(self, *, elapsed_seconds: float) -> dict:
+        evidence, payload = _recovery_seed_evidence(self, journal=self._journal, acknowledged=False)
+        _RecoveryProtocol.number(elapsed_seconds, "admission elapsed")
+        if not payload["elapsed_seconds"] <= elapsed_seconds < payload["limits"]["cycle_seconds"]:
+            raise ValueError("recovery admission clock is backward or expired")
+        if self._cancellation.is_set() is not False:
+            raise ValueError("recovery admission is stopped")
+        patch = copy.deepcopy(payload["tail_patch"])
+        patch.update(event="recovery_admitted", elapsed_seconds=elapsed_seconds)
+        return patch
+
+
+def _recovery_seed_evidence(seed, *, journal, acknowledged: bool) -> tuple[dict, dict]:
+    if (type(seed) is not _CycleRecoverySeed or type(journal) is not _RecoverableCycleJournal
+        or seed._journal is not journal or seed._pid != os.getpid() or seed._consumed):
+        raise ValueError("recovery seed is foreign, inherited or consumed")
+    evidence = journal.recovery_evidence()
+    payload = _cycle_guard_json(seed._payload)
+    if (evidence["owner_token"] is not seed._owner or evidence["cycle_id"] != payload["cycle_id"]
+        or evidence["queue_path"] != payload["queue_path"] or evidence["controller_epoch"] != payload["controller_epoch"]
+        or evidence["revalidated_prefix_sha256"] != payload["prefix_sha256"]):
+        raise ValueError("recovery seed lost original custody")
+    ack = evidence["local_recovery_ack"]
+    if acknowledged:
+        if (type(ack) is not dict or ack["owner_token"] is not seed._owner
+            or ack["controller_epoch"] != payload["controller_epoch"] or ack["seq"] != payload["seq"] + 1
+            or ack["revalidated_prefix_sha256"] != payload["prefix_sha256"]
+            or ack["acknowledged_prefix_sha256"] != evidence["prefix_sha256"]
+            or evidence["tail"]["seq"] != payload["seq"] + 1 or evidence["tail"]["event"] != "recovery_admitted"):
+            raise ValueError("recovery seed lacks this process's fresh epoch acknowledgment")
+        patch = {key: evidence["tail"][key] for key in _RecoverableCycleJournal._PATCH}
+        expected = payload["tail_patch"] | {"event": "recovery_admitted", "elapsed_seconds": patch["elapsed_seconds"]}
+        if (_CycleJournal._line(patch) != _CycleJournal._line(expected)
+            or patch["elapsed_seconds"] < payload["elapsed_seconds"]):
+            raise ValueError("acknowledged recovery changed staged state")
+    elif ack is not None or evidence["prefix_sha256"] != payload["prefix_sha256"] or evidence["tail"]["seq"] != payload["seq"]:
+        raise ValueError("recovery seed prefix is no longer awaiting admission")
+    return evidence, payload
+
+
+def _recovery_seed_state(seed: _CycleRecoverySeed, *, journal) -> dict:
+    """Return independent installation copies only after a local durable return."""
+    evidence, state = _recovery_seed_evidence(seed, journal=journal, acknowledged=True)
+    state["elapsed_seconds"] = evidence["tail"]["elapsed_seconds"]
+    state["tail_patch"] = {key: copy.deepcopy(evidence["tail"][key]) for key in _RecoverableCycleJournal._PATCH}
+    return state
+
+
+def _consume_recovery_seed(seed: _CycleRecoverySeed, inputs: dict, *, journal) -> dict:
+    state = _recovery_seed_state(seed, journal=journal)
+    expected = {key: state[key] for key in ("queue_path", "pins_path", "pins_raw_sha256", "cycle_id", "limits", "admitted_item_ids")}
+    expected.update(entry_monotonic=state["origin"]["entry_monotonic"], progress_by_item=state["frozen"]["progress_by_item"])
+    if type(inputs) is not dict or _CycleJournal._line(inputs) != _CycleJournal._line(expected):
+        raise ValueError("resumed inputs differ from the original sealed cycle")
+    seed._consumed = True
+    return state
+
+
+def _recovery_queue(path: str) -> tuple[bytes, dict]:
+    raw = _cycle_guard_read(path)
+    value = _cycle_guard_json(raw)
+    rows = value if type(value) is list else value.get("work_items", value.get("items", [])) if type(value) is dict else None
+    if type(rows) is dict:
+        rows = [{"id": key, **item} if type(item) is dict else {"id": key, "value": item} for key, item in rows.items()]
+    if type(rows) is not list or any(type(item) is not dict for item in rows):
+        raise ValueError("invalid recovery queue")
+    by_id = {atlas_work_items.item_id(item): item for item in rows}
+    operations = [str(item.get("operation_id") or "atlas-work-item:" + atlas_work_items.item_id(item)) for item in rows]
+    if len(by_id) != len(rows) or any(not sid for sid in by_id) or len(set(operations)) != len(operations):
+        raise ValueError("ambiguous recovery queue identities")
+    return raw, by_id
+
+
+def _recovery_bind_snapshot(pins: dict, state: dict) -> None:
+    import atlas_local_sizing
+    snapshot = state["source_snapshot"]
+    exact = {"input_digests": {row["path"]: row["sha256"] for row in pins["inputs"]},
+        "template_candidates": pins["template_source"]["candidates"], "runtime_head": pins["runtime"]["head"],
+        "execution_heads": {row["checkout_path"]: row["head"] for row in pins["execution_checkouts"]},
+        "entry_changes": {row["checkout_path"]: row["entry_changes"] for row in pins["execution_checkouts"]}}
+    if any(_CycleJournal._line(snapshot[key]) != _CycleJournal._line(value) for key, value in exact.items()):
+        raise ValueError("saved baseline differs from original pins")
+    closure = {row["item_id"]: row for row in pins["item_closure"]}
+    if set(snapshot["immutable_inputs"]) != set(closure):
+        raise ValueError("saved immutable closure differs from original pins")
+    for sid, row in closure.items():
+        value = snapshot["immutable_inputs"][sid]
+        if (value["source_id"] != sid or value["operation_id"] != row["operation_id"]
+            or value["execution_repo"] != row["execution_checkout"] or value["depends_on"] != row["depends_on"]
+            or atlas_work_items.content_hash(value) != row["immutable_sha256"]):
+            raise ValueError("saved closure fingerprint differs from original pins")
+    if set(snapshot["expected_static"]) != set(pins["admitted_item_ids"]) or set(state["progress_by_item"]) != set(pins["admitted_item_ids"]):
+        raise ValueError("saved admission differs from original pins")
+    for sid in pins["admitted_item_ids"]:
+        context, expected = snapshot["immutable_inputs"][sid]["context"], snapshot["expected_static"][sid]
+        if (type(context.get("local_execution_v1")) is not dict or atlas_local_sizing.qualify(context,
+            [{"role_id": role["role_id"], "goal_gate": role["goal_gate"]} for role in expected["roles"]])["status"] != "qualified"):
+            raise ValueError("recovery requires qualified explicit local model routing")
+
+
+def _recovery_settlement_metadata(item: dict, row: dict, *, pins: dict, staged: dict, selectors: dict, allowance: int) -> dict | None:
+    """Admit exact invocation paths and metadata before any selected target read."""
+    settlement, sid = row["recovery_state"]["settlement"], row["source_id"]
+    result, claim = settlement["result"], settlement["claim"]
+    operation = _cycle_guard_project(item, {sid: item})
+    if (operation["source_id"] != sid or operation["operation_id"] != row["operation_id"]
+        or operation["state"] != result["status"] or item.get("result") != result
+        or atlas_work_items.content_hash(item.get("result")) != row["result_sha256"]
+        or atlas_work_items.content_hash(claim) != row["claim_key"]):
+        raise ValueError("current result or source disagrees with latest settlement")
+    if result["status"] in atlas_work_items.READY_STATES:
+        previous = item.get("previous_claims")
+        if item.get("claim") is not None or type(previous) is not list or not previous or previous[-1] != claim:
+            raise ValueError("latest settled claim is not the current previous claim")
+    elif item.get("claim") != claim:
+        raise ValueError("current retained claim disagrees with latest settlement")
+    if not row["effects"]["launch"]["attempted"]:
+        return None
+    evidence, invocation = result["evidence"], row["invocation_id"]
+    _RecoveryProtocol.hex(invocation, {32}, "settled invocation")
+    root = Path(pins["queue_path"]).parent / ".atlas-supervisor" / hashlib.sha256(pins["queue_path"].encode()).hexdigest() / (staged["cycle_id"] + ".jobs")
+    job = root / ("atlas-work-item-" + atlas_work_items.safe_id(sid) + "-" + invocation)
+    paths = {"job_dir": str(job), "operation_path": str(job / "operation.json"), "output_path": str(job / "worker-output.txt"),
+        "team_run_path": str(job / "team-run.json"), "team_rollup_path": str(job / "team-rollup.md"),
+        "team_role_tasks_path": str(job / "team-role-tasks.json"), "team_role_results_path": str(job / "team-role-results.json")}
+    if any(evidence.get(key) != value for key, value in paths.items()):
+        raise ValueError("latest settlement artifact path is outside its exact invocation")
+    if evidence.get("invocation_completed") is not True or evidence.get("termination_proved") is not True or evidence.get("process_invocation_id") != invocation:
+        raise ValueError("settled invocation lacks completion proof")
+    marker = item.get("process_uncertainty")
+    required = {"status", "invocation_id", "command_sha256", "started_at", "job_dir", "resolved_at"}
+    if (type(marker) is not dict or not required.issubset(marker) or set(marker) - required - {"pid", "pgid", "cancelled_before_start"}
+        or marker["status"] != "resolved" or marker["invocation_id"] != invocation or marker["job_dir"] != str(job)
+        or marker.get("cancelled_before_start", False) is not False):
+        raise ValueError("current invocation marker is missing, foreign or unresolved")
+    for key in ("started_at", "resolved_at"):
+        _RecoveryProtocol.text(marker[key], "marker " + key)
+    for key in ("pid", "pgid"):
+        if key in marker and (type(marker[key]) is not int or marker[key] <= 0):
+            raise ValueError("malformed optional marker process identity")
+    command = [str(Path(pins["runtime"]["checkout_path"]) / "templates/local-automation-runtime/atlas-agent-role-runner"),
+               "--command-config", selectors["command_config"], "--max-roles", str(allowance)]
+    if marker["command_sha256"] != hashlib.sha256(json.dumps(command).encode()).hexdigest():
+        raise ValueError("invocation command differs from pinned canonical routing")
+    runs = item.get("workflow_runs")
+    record = next((value for value in reversed(runs) if type(value) is dict), None) if type(runs) is list else None
+    projected = {"contract_hash": evidence.get("contract_hash"), "rework_count": evidence.get("rework_count", 0),
+        "goal_acceptance": evidence.get("goal_acceptance"), "status": evidence["team_run"].get("status"),
+        "team_run": evidence["team_run"], "workflow_selection": evidence.get("workflow_selection") if type(evidence.get("workflow_selection")) is dict else {},
+        "artifacts": {key: paths[key] for key in ("team_run_path", "team_rollup_path", "team_role_tasks_path", "team_role_results_path")},
+        "operation_id": row["operation_id"]}
+    if (type(record) is not dict or set(record) != set(projected) | {"recorded_at", "team_rollup_markdown"}
+        or any(record.get(key) != value for key, value in projected.items())
+        or type(record["team_run"]) is not dict or record["team_run"].get("work_item_id") != sid):
+        raise ValueError("latest workflow record disagrees with latest settlement")
+    _RecoveryProtocol.text(record["recorded_at"], "workflow recorded_at")
+    return {"record": record, "paths": paths}
+
+
+def _admit_cycle_recovery(pins: dict, frozen: dict, *, journal, boot_id: str, monotonic, cancellation) -> dict:
+    """Stage current trust; return either a sealed candidate or read-only observation."""
+    observation = {"validated": False, "old_tail_acknowledgment": "unknown"}
+    def result(status, reason, seed=None):
+        return {"status": status, "reason": reason, "observation": copy.deepcopy(observation), "seed": seed}
+    def clock():
+        try:
+            return monotonic()
+        except Exception as exc:
+            raise ValueError("recovery monotonic observation failed") from exc
+    try:
+        if type(journal) is not _RecoverableCycleJournal or not journal._recovered or not journal._awaiting_recovery:
+            raise ValueError("recovery validation requires an adopted unadmitted journal")
+        evidence = journal.recovery_evidence()
+        if evidence["local_recovery_ack"] is not None:
+            raise ValueError("recovery validation cannot reuse an acknowledged epoch")
+        observed_tail = evidence["tail"]
+        observation.update({key: copy.deepcopy(observed_tail[key]) for key in ("cycle_id", "seq", "origin", "limits", "counters", "elapsed_seconds")})
+        observation.update(frontier=observed_tail["event"], prefix_sha256=evidence["prefix_sha256"],
+                           controller_epoch=evidence["controller_epoch"], prior_controller_epoch=observed_tail["controller_epoch"])
+        candidate = _validate_recovery_candidate(evidence["raw"], boot_id=boot_id, monotonic=clock())
+        observation["elapsed_seconds"] = candidate["elapsed_seconds"]
+        if candidate["status"] == "reconciliation_required":
+            return result("reconciliation_required", candidate["reason"])
+        state, tail = candidate["recovery_state"], evidence["tail"]
+        _RecoveryProtocol.exact(frozen, {"pins_path", "pins_raw_sha256", "cycle_id", "source_snapshot", "progress_by_item"}, "live frozen context")
+        if (frozen["pins_path"] != tail["origin"]["pins_path"] or frozen["pins_raw_sha256"] != tail["pins_sha256"]
+            or frozen["cycle_id"] != tail["cycle_id"]):
+            raise ValueError("recovery pins path or identity differs from original")
+        raw_pins = _cycle_guard_read(frozen["pins_path"])
+        if hashlib.sha256(raw_pins).hexdigest() != tail["pins_sha256"] or _decode_cycle_pins(raw_pins) != pins or pins != journal._pins:
+            raise ValueError("recovery pins bytes or decoded identity changed")
+        _recovery_bind_snapshot(pins, state)
+        staged = {key: copy.deepcopy(frozen[key]) for key in ("pins_path", "pins_raw_sha256", "cycle_id")}
+        staged.update(source_snapshot=copy.deepcopy(state["source_snapshot"]), progress_by_item=copy.deepcopy(state["progress_by_item"]))
+        staged_bytes = _CycleJournal._line(staged)
+        stopped, inspection_error = False, False
+        def check_stop():
+            nonlocal stopped, inspection_error
+            try:
+                value = cancellation.is_set()
+                if type(value) is not bool:
+                    raise ValueError("invalid recovery stop observation")
+                stopped |= value
+            except Exception:
+                inspection_error = True
+        check_stop()
+        queue_raw, by_id = _recovery_queue(pins["queue_path"])
+        latest, prior, claimed, observed = {}, None, None, 0
+        for row in evidence["events"]:
+            if row["event"] == "claimed":
+                claimed = row
+            if row["event"] == "claim_settled":
+                sid, settlement = row["source_id"], row["recovery_state"]["settlement"]
+                expected = staged["source_snapshot"]["expected_static"][sid] | {
+                    "run_id": prior["progress_by_item"][sid]["run_id"], "completed_roles_before": prior["progress_by_item"][sid]["completed_roles"]}
+                assessment = (_bounded_result_assessment(settlement["result"], expected) if row["effects"]["launch"]["attempted"]
+                              else {"decision": "stop", "reason": None, "new_completed_roles": []})
+                if settlement["trusted_expectation"] != expected or settlement["assessment"] != assessment:
+                    raise ValueError("settlement lineage differs from freshly bound expectations")
+                observed += len(assessment["new_completed_roles"])
+                latest[sid] = (row, row["counters"]["roles_reserved"] - claimed["counters"]["roles_reserved"])
+            if row["recovery_state"] is not None:
+                prior = row["recovery_state"]
+        if observed != tail["counters"]["observed_completed_roles"]:
+            raise ValueError("accepted role count differs from settled lineage")
+        selectors = _bounded_cli_selectors(pins, staged)
+        metadata = []
+        for sid, (row, allowance) in latest.items():
+            if sid not in by_id:
+                raise ValueError("settled item disappeared")
+            metadata.append(_recovery_settlement_metadata(by_id[sid], row, pins=pins, staged=staged, selectors=selectors, allowance=allowance))
+        healthy = {"changed": False, "reason": None, "head_changed": False, "trusted_expectation": None}
+        for pass_number in range(2):
+            if _observe_cycle_inputs(pins, staged, "before_step", None) != healthy or _CycleJournal._line(staged) != staged_bytes:
+                raise ValueError("recovery source, workflow or held progress changed")
+            if pass_number == 0:
+                for entry in metadata:
+                    if entry is not None:
+                        import atlas_workflows
+                        templates = [atlas_workflows.TeamTemplate.from_dict(_cycle_guard_json(_cycle_guard_read(path)))
+                                     for path in pins["template_source"]["candidates"]]
+                        selected = [template for template in templates if template.id == entry["record"]["team_run"]["template_id"]]
+                        if len(selected) != 1:
+                            raise ValueError("settlement template is ambiguous")
+                        run = atlas_workflows.TeamRun.from_dict(_cycle_guard_json(_cycle_guard_read(entry["paths"]["team_run_path"])))
+                        text = _cycle_guard_read(entry["paths"]["team_rollup_path"]).decode("utf-8", errors="strict")
+                        if text != run.rollup_markdown(selected[0]) or entry["record"]["team_rollup_markdown"] != text[:20000]:
+                            raise ValueError("latest workflow rollup disagrees with current artifact")
+        if _cycle_guard_read(pins["queue_path"]) != queue_raw:
+            raise ValueError("recovery queue changed during validation")
+        final_evidence = journal.recovery_evidence()
+        if final_evidence["owner_token"] is not evidence["owner_token"] or final_evidence["prefix_sha256"] != evidence["prefix_sha256"]:
+            raise ValueError("recovery custody changed during validation")
+        elapsed = _same_boot_recovery_elapsed(tail["origin"], boot_id, clock(), max(tail["elapsed_seconds"], candidate["elapsed_seconds"]))
+        check_stop()
+        observation.update(validated=True, elapsed_seconds=elapsed, progress_by_item=copy.deepcopy(state["progress_by_item"]),
+                           done_ids=list(state["done_ids"]), disposition=copy.deepcopy(state["disposition"]))
+        queue_blocked = any(atlas_work_items.item_state(item) in atlas_work_items.ACTIVE_STATES
+            or (item.get("claim") is not None and atlas_work_items.item_state(item) not in atlas_work_items.TERMINAL_STATES | {"blocked"})
+            or (item.get("process_uncertainty") is not None and (type(item["process_uncertainty"]) is not dict or item["process_uncertainty"].get("status") != "resolved")) for item in by_id.values())
+        if candidate["status"] == "report_only":
+            return result("report_only", candidate["reason"])
+        if inspection_error or stopped or elapsed >= tail["limits"]["cycle_seconds"]:
+            return result("report_only", "stop_inspection_error" if inspection_error else "stop" if stopped else "deadline")
+        if queue_blocked:
+            return result("reconciliation_required", "queue retains active claim or process uncertainty")
+        payload = {"queue_path": pins["queue_path"], "pins_path": frozen["pins_path"], "pins_raw_sha256": tail["pins_sha256"],
+            "cycle_id": tail["cycle_id"], "controller_epoch": evidence["controller_epoch"], "origin": tail["origin"], "limits": tail["limits"],
+            "admitted_item_ids": pins["admitted_item_ids"], "prefix_sha256": evidence["prefix_sha256"], "seq": tail["seq"],
+            "elapsed_seconds": elapsed, "frozen": staged, "capsule": state, "counters": tail["counters"],
+            "tail_patch": {key: tail[key] for key in _RecoverableCycleJournal._PATCH}, "selectors": selectors,
+            "settled_item_ids": sorted(latest), "settlement_bindings": {
+                sid: {key: copy.deepcopy(row[key]) for key in ("seq", "operation_id", "claim_key", "invocation_id", "result_sha256", "stored_result_sha256")}
+                for sid, (row, _) in latest.items()}}
+        seed = _CycleRecoverySeed(payload, evidence["owner_token"], journal, cancellation, seal=_CycleRecoverySeed._SEAL)
+        return result("continuation_candidate", None, seed)
+    except (ValueError, OSError, TypeError, KeyError, AttributeError, UnicodeError, RecursionError, OverflowError) as exc:
+        return result("reconciliation_required", str(exc))
+
 
 
 def target_repos(path: str | None) -> list[str]:
@@ -3311,8 +4436,228 @@ def _bounded_cli_runtime() -> Path:
     return runtime
 
 
+def _bounded_cli_boot_id() -> str:
+    """Read the actual Linux monotonic-domain identity, without a fallback."""
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", boot) is None:
+        raise ValueError("invalid current Linux boot UUID")
+    return boot
+
+
+def _bounded_cli_recovery_observation(status: str, reason, observation: dict) -> dict:
+    """Serialize independent read-only evidence; never issue a historical witness."""
+    observation = copy.deepcopy(observation)
+    disposition = observation.get("disposition", {})
+    terminal = disposition.get("outcome") if status == "report_only" else None
+    if terminal is None:
+        terminal = "cancelled" if status == "report_only" else "blocked"
+    failure = disposition.get("reason") if disposition.get("outcome") == terminal else reason
+    return {"terminal_outcome": terminal, "unresolved": status != "report_only", "closure_witness": None,
+        "failure": failure, "counters": observation.get("counters"),
+        "elapsed_seconds": observation.get("elapsed_seconds"), "progress_by_item": observation.get("progress_by_item", {}),
+        "recovery": observation | {"status": status, "reason": reason}}
+
+
+def _run_recoverable_cli(args: argparse.Namespace, argv: list[str]) -> dict:
+    """Compose explicit v2 custody, fresh trust admission and the existing worker."""
+    import signal
+    import uuid
+    entry = time.monotonic()
+    if type(entry) not in (int, float) or not math.isfinite(entry) or entry < 0:
+        raise ValueError("invalid recoverable entry clock")
+    mandatory = {"--atlas-bounded", "--atlas-recoverable", "--atlas-work-items", "--atlas-role-command-config", "--atlas-cycle-pins",
+        "--atlas-max-steps", "--atlas-max-claims", "--atlas-max-roles", "--atlas-role-max", "--atlas-cycle-seconds",
+        "--atlas-worker-timeout-seconds", "--atlas-worker-termination-grace-seconds", "--atlas-stop-file"}
+    options = [token.split("=", 1)[0] for token in argv if token.startswith("--")]
+    allowed = mandatory | {"--atlas-resume-cycle", "--once", "--team-templates", "--agent-registry", "--agent-root"}
+    if not mandatory.issubset(options) or len(options) != len(set(options)) or set(options) - allowed:
+        raise ValueError("recoverable mode requires explicit unique options and forbids legacy/mixed modes")
+    resume = args.atlas_resume_cycle
+    if resume is not None and (type(resume) is not str or re.fullmatch("[0-9a-f]{32}", resume) is None):
+        raise ValueError("invalid explicit recovery cycle")
+    limits = {"max_steps": args.atlas_max_steps, "max_claims": args.atlas_max_claims, "max_roles": args.atlas_max_roles,
+        "role_max": args.atlas_role_max, "cycle_seconds": args.atlas_cycle_seconds,
+        "worker_timeout_seconds": args.atlas_worker_timeout_seconds,
+        "worker_termination_grace_seconds": args.atlas_worker_termination_grace_seconds, "stop_file": args.atlas_stop_file}
+    _bounded_budget_reduce({key: limits[key] for key in ("max_steps", "max_claims", "max_roles", "role_max", "cycle_seconds")},
+        {"steps": 0, "claims_reserved": 0, "roles_reserved": 0, "cancelled": False, "cancel_reason": None},
+        {"kind": "check", "elapsed_seconds": 0, "stop_requested": False})
+    for key in ("worker_timeout_seconds", "worker_termination_grace_seconds"):
+        value = limits[key]
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0 or (key == "worker_timeout_seconds" and value == 0):
+            raise ValueError("invalid explicit worker duration")
+    for path in (args.atlas_work_items, args.atlas_role_command_config, args.atlas_cycle_pins, args.atlas_stop_file,
+                 args.team_templates, args.agent_registry, args.agent_root):
+        if path is not None:
+            _cycle_guard_path(path)
+    cancellation = _BoundedCliCancellation(args.atlas_stop_file)
+    prior_handlers, candidate, journal = {}, None, None
+    observation = {"validated": False, "cycle_id": resume, "controller_epoch": None,
+        "old_tail_acknowledgment": "unknown", "evidence_source": "selected_existing_history",
+        "origin": None, "frontier": None, "seq": None, "prefix_sha256": None,
+        "counters": None, "limits": None, "elapsed_seconds": None}
+    try:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous = signal.getsignal(signum)
+            signal.signal(signum, cancellation.signal)
+            prior_handlers[signum] = previous
+        try:
+            if resume is not None:
+                # No pins or selected artifact is read before existing-only
+                # lock acquisition and original pathname admission.
+                candidate = _RecoverableCycleJournal.acquire_for_recovery(args.atlas_work_items, resume)
+                selected = candidate.snapshot()
+                tail = selected["tail"]
+                observation.update({key: copy.deepcopy(tail[key]) for key in ("cycle_id", "controller_epoch", "seq", "origin", "limits", "counters", "elapsed_seconds")})
+                observation.update(frontier=tail["event"], prefix_sha256=selected["prefix_sha256"])
+                if tail["origin"]["pins_path"] != args.atlas_cycle_pins:
+                    raise ValueError("recovery pins path differs from original before pins read")
+                if _CycleJournal._line(limits) != _CycleJournal._line(tail["limits"]):
+                    raise ValueError("explicit recovery limits differ from original")
+            raw = _cycle_guard_read(args.atlas_cycle_pins)
+            pins = _decode_cycle_pins(raw)
+            if pins["queue_path"] != args.atlas_work_items:
+                raise ValueError("bounded queue differs from pins")
+            raw_digest = hashlib.sha256(raw).hexdigest()
+            cycle = resume or uuid.uuid4().hex
+            epoch = uuid.uuid4().hex
+            _RecoveryProtocol.hex(cycle, {32}, "internally generated cycle")
+            _RecoveryProtocol.hex(epoch, {32}, "internally generated epoch")
+            queue, pins_path = pins["queue_path"], args.atlas_cycle_pins
+            if resume is not None:
+                journal = _RecoverableCycleJournal.from_recovery_candidate(candidate, pins, raw_digest, limits,
+                    controller_epoch=epoch, acknowledged_closures={})
+            runtime = _bounded_cli_runtime()
+            if pins["runtime"]["checkout_path"] != str(runtime.parent.parent):
+                raise ValueError("pins do not bind the executing runtime checkout")
+            declared_configs = [row["path"] for row in pins["inputs"] if row["kind"] == "role_command_config"]
+            if declared_configs != [args.atlas_role_command_config]:
+                raise ValueError("bounded command config differs from declaration")
+            boot = _bounded_cli_boot_id()
+            progress = {}
+            frozen = {"pins_path": pins_path, "pins_raw_sha256": raw_digest, "cycle_id": cycle,
+                "source_snapshot": None, "progress_by_item": progress}
+            seed, selectors = None, None
+            def check_selectors(selected):
+                for argument, derived in ((args.team_templates, selected["templates_dir"]),
+                    (args.agent_registry, selected["agent_registry_path"]), (args.agent_root, selected["agent_root"])):
+                    if argument is not None and argument != derived:
+                        raise ValueError("bounded selector conflicts with pinned derivation")
+            if resume is not None:
+                state = tail["recovery_state"]
+                if state is not None:
+                    staged = frozen | {"source_snapshot": copy.deepcopy(state["source_snapshot"]),
+                        "progress_by_item": copy.deepcopy(state["progress_by_item"])}
+                    check_selectors(_bounded_cli_selectors(pins, staged))
+                admitted = _admit_cycle_recovery(pins, frozen, journal=journal, boot_id=boot,
+                    monotonic=time.monotonic, cancellation=cancellation)
+                observation = admitted["observation"] | {"evidence_source": "held_existing_history"}
+                if admitted["status"] != "continuation_candidate":
+                    return _bounded_cli_recovery_observation(admitted["status"], admitted["reason"], observation)
+                seed = admitted["seed"]
+                elapsed = _same_boot_recovery_elapsed(tail["origin"], boot, time.monotonic(), observation["elapsed_seconds"])
+                observation["elapsed_seconds"] = elapsed
+                try:
+                    stopped = cancellation.is_set()
+                except Exception:
+                    return _bounded_cli_recovery_observation("report_only", "stop_inspection_error", observation)
+                if stopped or elapsed >= limits["cycle_seconds"]:
+                    return _bounded_cli_recovery_observation("report_only", "stop" if stopped else "deadline", observation)
+                admission = seed.admission_patch(elapsed_seconds=elapsed)
+                journal.acknowledge_recovery(admission, expected_prefix_sha256=observation["prefix_sha256"])
+                restored = _recovery_seed_state(seed, journal=journal)
+                # Stage every copy before installing either live map. These
+                # maps preserve the original source authority and share progress.
+                installed = copy.deepcopy(restored["frozen"])
+                selectors = copy.deepcopy(restored["selectors"])
+                check_selectors(selectors)
+                inputs = {key: copy.deepcopy(restored[key]) for key in ("queue_path", "pins_path", "pins_raw_sha256", "cycle_id", "limits", "admitted_item_ids")}
+                inputs.update(entry_monotonic=restored["origin"]["entry_monotonic"], progress_by_item=installed["progress_by_item"])
+                frozen, progress = installed, installed["progress_by_item"]
+            else:
+                origin = {"boot_id": boot, "entry_monotonic": entry, "pins_path": pins_path}
+                journal = _RecoverableCycleJournal(queue, pins, raw_digest, limits, cycle_id=cycle,
+                    acknowledged_closures={}, controller_epoch=epoch, origin=origin)
+                inputs = {"queue_path": queue, "pins_path": pins_path, "pins_raw_sha256": raw_digest, "cycle_id": cycle,
+                    "entry_monotonic": entry, "limits": limits, "admitted_item_ids": list(pins["admitted_item_ids"]), "progress_by_item": progress}
+            queue_key = hashlib.sha256(queue.encode("utf-8")).hexdigest()
+            jobs = Path(queue).parent / ".atlas-supervisor" / queue_key / (cycle + ".jobs")
+            store = atlas_work_items.AtlasWorkItemStore(queue)
+            provider = atlas_work_items.AtlasWorkItemOperationProvider(store)
+            def guard(checkpoint, operation):
+                nonlocal selectors
+                if (frozen.get("cycle_id") != cycle or inputs.get("cycle_id") != cycle or inputs.get("queue_path") != queue
+                    or pins.get("queue_path") != queue or inputs.get("pins_path") != pins_path
+                    or inputs.get("pins_raw_sha256") != raw_digest or frozen.get("pins_path") != pins_path
+                    or frozen.get("pins_raw_sha256") != raw_digest or inputs.get("progress_by_item") is not frozen.get("progress_by_item")):
+                    return {"changed": True, "reason": "input_changed", "head_changed": False, "trusted_expectation": None}
+                if checkpoint != "entry":
+                    identity = journal.owned_jobs_identity()
+                    _bounded_cli_jobs(jobs, (identity["device"], identity["inode"]))
+                frame = _observe_cycle_inputs(pins, frozen, checkpoint, operation)
+                if checkpoint == "entry" and not frame["changed"]:
+                    import atlas_local_sizing
+                    for source_id in pins["admitted_item_ids"]:
+                        context = frozen["source_snapshot"]["immutable_inputs"][source_id]["context"]
+                        expected = frozen["source_snapshot"]["expected_static"][source_id]
+                        if type(context.get("local_execution_v1")) is not dict or atlas_local_sizing.qualify(context,
+                            [{"role_id": role["role_id"], "goal_gate": role["goal_gate"]} for role in expected["roles"]])["status"] != "qualified":
+                            raise ValueError("bounded work requires qualified explicit local model routing")
+                    selectors = _bounded_cli_selectors(pins, frozen)
+                    check_selectors(selectors)
+                return frame
+            def capsule_factory(*, progress_by_item, done_ids, cancellation, disposition, settlement):
+                return {"source_snapshot": copy.deepcopy(frozen["source_snapshot"]), "progress_by_item": progress_by_item,
+                    "done_ids": done_ids, "cancellation": cancellation, "jobs_identity": None, "disposition": disposition, "settlement": settlement}
+            def worker_factory(allowance):
+                return atlas_work_items.LocalCommandOperationWorker(
+                    [str(runtime / "atlas-agent-role-runner"), "--command-config", selectors["command_config"],
+                     "--max-roles", str(allowance)], jobs_dir=jobs, templates_dir=selectors["templates_dir"],
+                    agent_registry_path=selectors["agent_registry_path"], agent_root=selectors["agent_root"],
+                    timeout_seconds=limits["worker_timeout_seconds"], termination_grace_seconds=limits["worker_termination_grace_seconds"])
+            result = _run_bounded_cycle(inputs, provider=provider, worker_factory=worker_factory, monotonic=time.monotonic,
+                cancellation=cancellation, journal=journal, guard=guard, recovery_seed=seed,
+                recovery_capsule_factory=capsule_factory if resume is None else None)
+            # The adapter released custody. These are retained memory copies,
+            # not a fresh disk observation or authority. Old acknowledgment
+            # remains unknown; local admission means this process's return only.
+            memory = journal._events[-1] if journal._events else None
+            report = {"cycle_id": cycle, "controller_epoch": epoch, "old_tail_acknowledgment": "unknown" if resume else None,
+                "evidence_source": "controller_memory_after_release", "validated": False,
+                "local_recovery_admitted": journal._local_recovery_ack is not None,
+                "frontier": None, "seq": None, "prefix_sha256": None,
+                "origin": copy.deepcopy(journal._owned["origin"]), "limits": copy.deepcopy(limits),
+                "counters": copy.deepcopy(result["counters"])}
+            if memory is not None:
+                report.update({key: copy.deepcopy(memory[key]) for key in ("seq", "origin", "limits", "counters")})
+                report.update(frontier=memory["event"], prefix_sha256=hashlib.sha256(journal._raw).hexdigest())
+            status = "reconciliation_required" if result["unresolved"] else "resumed" if resume else "new_cycle"
+            return result | {"recovery": report | {"status": status, "mode": "resume" if resume else "fresh", "reason": result["failure"]}}
+        except (ValueError, OSError, RuntimeError, UnicodeError) as exc:
+            if resume is None:
+                raise
+            return _bounded_cli_recovery_observation("reconciliation_required", str(exc), observation)
+    finally:
+        errors = []
+        for owner in (journal, candidate):
+            if owner is not None:
+                try:
+                    owner.release()
+                except Exception as exc:
+                    errors.append(exc)
+        for signum, handler in prior_handlers.items():
+            try:
+                signal.signal(signum, handler)
+            except Exception as exc:
+                errors.append(exc)
+        if errors:
+            raise errors[0]
+
+
 def _run_bounded_cli(args: argparse.Namespace, argv: list[str]) -> dict:
     """Compose exactly one local finite cycle without entering legacy startup."""
+    if getattr(args, "atlas_recoverable", False) or getattr(args, "atlas_resume_cycle", None) is not None:
+        return _run_recoverable_cli(args, argv)
     import signal
     import uuid
     entry = time.monotonic()
@@ -3544,6 +4889,8 @@ def main() -> None:
         help="Post the triage Teams payload with local TEAMS_WEBHOOK_URL when configured.",
     )
     parser.add_argument("--atlas-bounded", action="store_true", help="Run one explicitly bounded, pinned local cycle.")
+    parser.add_argument("--atlas-recoverable", action="store_true", help="Record a v2 cycle with conservative same-boot recovery.")
+    parser.add_argument("--atlas-resume-cycle", help="Independently validate this exact v2 cycle under --atlas-bounded --atlas-recoverable.")
     parser.add_argument("--atlas-cycle-pins")
     parser.add_argument("--atlas-max-steps", type=int)
     parser.add_argument("--atlas-max-claims", type=int)
@@ -3566,7 +4913,8 @@ def main() -> None:
         return
     bounded_only = {"--atlas-cycle-pins", "--atlas-max-steps", "--atlas-max-claims", "--atlas-max-roles",
         "--atlas-cycle-seconds", "--atlas-worker-timeout-seconds", "--atlas-worker-termination-grace-seconds", "--atlas-stop-file"}
-    if any(getattr(args, option[2:].replace("-", "_")) is not None for option in bounded_only):
+    if (args.atlas_recoverable or args.atlas_resume_cycle is not None
+        or any(getattr(args, option[2:].replace("-", "_")) is not None for option in bounded_only)):
         parser.error("bounded-only options require --atlas-bounded")
 
     if not args.once and not args.daemon:
