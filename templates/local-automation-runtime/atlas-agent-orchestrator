@@ -819,6 +819,507 @@ def _decode_cycle_receipt(raw: bytes) -> list[dict]:
     return copy.deepcopy(events)
 
 
+def _run_bounded_cycle(inputs: dict, *, provider, worker_factory, monotonic,
+                       cancellation, journal, guard) -> dict:
+    """Run one private finite cycle through acknowledged public seams only.
+
+    The journal owns durability. The guard owns source observations and trusted
+    expectations. Neither a returned count nor a matching read repairs a lost
+    acknowledgment. Production entry points deliberately do not call this unit.
+    """
+    class CycleStop(Exception):
+        def __init__(self, reason: str, outcome: str, uncertain: bool = False):
+            self.reason, self.outcome, self.uncertain = reason, outcome, uncertain
+
+    state = {"steps": 0, "claims_reserved": 0, "roles_reserved": 0,
+             "cancelled": False, "cancel_reason": None}
+    observed = 0
+    elapsed = 0.0
+    clock_bad = inspection_bad = False
+    opened = False
+    healthy = True
+    unresolved = False
+    outcome, failure, witness = "blocked", None, None
+    accepted_progress: dict = {}
+    done_ids: set[str] = set()
+    identities = {key: None for key in ("operation_id", "source_id", "claim_key",
+                                        "invocation_id", "result_sha256", "stored_result_sha256")}
+    effects = {key: {"attempted": False, "ack": "not_attempted"}
+               for key in ("claim", "launch", "result")}
+
+    def stop(reason: str, terminal: str = "blocked", uncertain: bool = False) -> None:
+        raise CycleStop(reason, terminal, uncertain)
+
+    def digest(value: object) -> str:
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                        ensure_ascii=True, allow_nan=False).encode("utf-8")).hexdigest()
+
+    def counters() -> dict:
+        return {key: state[key] for key in ("steps", "claims_reserved", "roles_reserved")} | {
+            "observed_completed_roles": observed}
+
+    def sample() -> float:
+        nonlocal elapsed, clock_bad
+        try:
+            now = monotonic()
+            if type(now) not in (int, float) or not math.isfinite(now):
+                raise ValueError("invalid clock")
+            delta = now - inputs["entry_monotonic"]
+            if not math.isfinite(delta):
+                raise ValueError("invalid elapsed clock")
+            if delta < elapsed or delta < 0:
+                raise ValueError("backward clock")
+            elapsed = delta
+        except Exception:
+            clock_bad = True
+        return elapsed
+
+    def check() -> bool:
+        nonlocal state, inspection_bad
+        sample()
+        try:
+            requested = cancellation.is_set()
+            if type(requested) is not bool:
+                raise ValueError("invalid cancellation observation")
+        except Exception:
+            inspection_bad, requested = True, True
+        state = _bounded_budget_reduce(budget, state, {
+            "kind": "check", "elapsed_seconds": elapsed,
+            "stop_requested": requested or clock_bad,
+        })["state"]
+        return not state["cancelled"]
+
+    def stop_observation() -> tuple[str, str]:
+        if clock_bad:
+            return "invalid_result", "blocked"
+        if inspection_bad:
+            return "stop_inspection_error", "cancelled"
+        return ("deadline" if state["cancel_reason"] == "deadline" else "stop"), "cancelled"
+
+    def reserve(kind: str) -> dict:
+        nonlocal state
+        check()
+        decision = _bounded_budget_reduce(budget, state, {
+            "kind": kind, "elapsed_seconds": elapsed, "stop_requested": state["cancelled"],
+        })
+        state = decision["state"]
+        return decision
+
+    class CycleCancellation:
+        def is_set(self) -> bool:
+            return not check()
+
+    token = CycleCancellation()
+
+    def patch(event: str, reason: str | None = None, terminal: str | None = None) -> dict:
+        sample()
+        return {"event": event, "elapsed_seconds": elapsed, "counters": counters(),
+                **copy.deepcopy(identities), "effects": copy.deepcopy(effects),
+                "controller_reason": reason, "terminal_outcome": terminal, "unresolved": unresolved}
+
+    def emit(event: str) -> None:
+        nonlocal healthy
+        try:
+            journal.append(patch(event))
+        except Exception:
+            healthy = False
+            stop("receipt_unknown", uncertain=True)
+
+    def restore_progress() -> None:
+        progress.clear()
+        progress.update(copy.deepcopy(accepted_progress))
+
+    def observe(checkpoint: str, operation=None, operation_snapshot=None) -> tuple[dict | None, str | None]:
+        # B4 initializes entry once; after that the accepted map is A3-owned.
+        before = copy.deepcopy(accepted_progress)
+        try:
+            operation_dict = operation_snapshot if operation_snapshot is not None else (None if operation is None else operation.to_dict())
+            frame = copy.deepcopy(guard(checkpoint, copy.deepcopy(operation_dict)))
+            if type(frame) is not dict or set(frame) != {"changed", "reason", "head_changed", "trusted_expectation"}:
+                raise ValueError("invalid guard frame")
+            if type(frame["changed"]) is not bool or type(frame["head_changed"]) is not bool:
+                raise ValueError("invalid guard booleans")
+            if frame["reason"] not in (None, "input_changed", "out_of_scope_change"):
+                raise ValueError("invalid guard reason")
+            if frame["changed"] != (frame["reason"] is not None) or (frame["head_changed"] and not frame["changed"]):
+                raise ValueError("inconsistent guard assessment")
+            if checkpoint != "entry" and progress != before:
+                raise ValueError("guard changed accepted progress")
+            expectation = frame["trusted_expectation"]
+            if operation is None or frame["changed"]:
+                if expectation is not None:
+                    raise ValueError("unexpected guard expectation")
+            else:
+                if type(expectation) is not dict:
+                    raise ValueError("missing guard expectation")
+                # The accepted pure helper validates expected before it examines
+                # the deliberately empty result; no envelope supplies trust.
+                _bounded_result_assessment({}, expectation)
+                item_progress = accepted_progress[operation.source_id]
+                if (expectation["source_type"] != operation.source_type
+                    or expectation["source_id"] != operation.source_id
+                    or expectation["operation_id"] != operation.operation_id
+                    or expectation["run_id"] != item_progress["run_id"]
+                    or expectation["completed_roles_before"] != item_progress["completed_roles"]):
+                    raise ValueError("guard expectation disagrees with held identity/progress")
+            return frame, None
+        except Exception:
+            restore_progress()
+            return None, "invalid_result"
+
+    def drift(frame: dict | None, error: str | None) -> tuple[str, str] | None:
+        if error:
+            return error, "blocked"
+        if frame["changed"]:
+            return frame["reason"], "input_changed"
+        return None
+
+    def queue_item() -> tuple[dict, dict]:
+        # One fresh load per named observation. Never retry or reuse a stale
+        # snapshot for claim binding or result verification.
+        payload = provider.store.load()
+        if type(payload) is not dict or type(payload.get("work_items")) is not list:
+            raise ValueError("invalid fresh queue")
+        by_id = {}
+        for item in payload["work_items"]:
+            if type(item) is not dict:
+                raise ValueError("invalid queue item")
+            item_id = atlas_work_items.item_id(item)
+            if not item_id or item_id in by_id:
+                raise ValueError("ambiguous queue identity")
+            by_id[item_id] = item
+        item = by_id.get(identities["source_id"])
+        if item is None:
+            raise ValueError("held item absent")
+        return item, by_id
+
+    try:
+        # Fail before any effect on a malformed caller contract. Finally still
+        # releases the injected journal, even when it was never opened.
+        keys = {"queue_path", "pins_path", "pins_raw_sha256", "cycle_id", "entry_monotonic",
+                "limits", "admitted_item_ids", "progress_by_item"}
+        if type(inputs) is not dict or set(inputs) != keys:
+            raise ValueError("bounded cycle inputs must match the exact handoff")
+        for name in ("queue_path", "pins_path"):
+            value = inputs[name]
+            if type(value) is not str or not value.startswith("/") or "\\" in value or "\x00" in value or any(
+                part in {"", ".", ".."} for part in value.split("/")[1:]
+            ):
+                raise ValueError("cycle path must be lexical canonical absolute")
+        if type(inputs["pins_raw_sha256"]) is not str or re.fullmatch("[0-9a-f]{64}", inputs["pins_raw_sha256"]) is None:
+            raise ValueError("invalid raw pins digest")
+        if type(inputs["cycle_id"]) is not str or re.fullmatch("[0-9a-f]{32}", inputs["cycle_id"]) is None:
+            raise ValueError("invalid cycle identity")
+        if type(inputs["entry_monotonic"]) not in (int, float) or not math.isfinite(inputs["entry_monotonic"]):
+            raise ValueError("invalid entry clock")
+        limits = inputs["limits"]
+        budget_keys = {"max_steps", "max_claims", "max_roles", "role_max", "cycle_seconds"}
+        if type(limits) is not dict or set(limits) != budget_keys | {
+            "worker_timeout_seconds", "worker_termination_grace_seconds", "stop_file"
+        }:
+            raise ValueError("invalid full cycle limits")
+        budget = {key: limits[key] for key in budget_keys}
+        _bounded_budget_reduce(budget, state, {"kind": "check", "elapsed_seconds": 0, "stop_requested": False})
+        for name, minimum in (("worker_timeout_seconds", 0), ("worker_termination_grace_seconds", -1)):
+            value = limits[name]
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0 or (minimum == 0 and value == 0):
+                raise ValueError("invalid worker duration")
+        if type(limits["stop_file"]) is not str or not limits["stop_file"].startswith("/"):
+            raise ValueError("stop file must be absolute")
+        admitted = inputs["admitted_item_ids"]
+        if (type(admitted) is not list or not admitted or any(type(v) is not str or not v.strip() for v in admitted)
+            or admitted != sorted(set(admitted))):
+            raise ValueError("invalid admitted IDs")
+        admitted_set = set(admitted)
+        progress = inputs["progress_by_item"]
+        if type(progress) is not dict or progress:
+            raise ValueError("cycle progress must be an initially empty shared map")
+        try:
+            frame, error = observe("entry")
+            problem = drift(frame, error)
+            if problem:
+                restore_progress()
+                stop(*problem)
+            if set(progress) != admitted_set:
+                restore_progress()
+                stop("invalid_result")
+            for record in progress.values():
+                if (type(record) is not dict or set(record) != {"run_id", "completed_roles"}
+                    or (record["run_id"] is not None and (type(record["run_id"]) is not str or not record["run_id"].strip()))
+                    or type(record["completed_roles"]) is not list
+                    or any(type(v) is not str or not v.strip() for v in record["completed_roles"])
+                    or record["completed_roles"] != sorted(set(record["completed_roles"]))
+                    or (record["run_id"] is None and record["completed_roles"])):
+                    restore_progress()
+                    stop("invalid_result")
+            accepted_progress = copy.deepcopy(progress)
+            try:
+                journal.acquire_and_open(patch("opened"))
+                opened = True
+            except Exception:
+                healthy = False
+                stop("receipt_unknown", uncertain=True)
+
+            while True:
+                for key in identities:
+                    identities[key] = None
+                effects = {key: {"attempted": False, "ack": "not_attempted"} for key in effects}
+                decision = reserve("step")
+                if not decision["allowed"]:
+                    if state["cancelled"]:
+                        stop(*stop_observation())
+                    stop("budget_stop", "budget_stop")
+                frame, error = observe("before_step")
+                problem = drift(frame, error)
+                if problem:
+                    stop(*problem)
+                emit("step_started")
+                if not check():
+                    stop(*stop_observation())
+                try:
+                    ready = provider.ready_operations()
+                except Exception:
+                    stop("queue_disagreement", uncertain=True)
+                check()
+                if type(ready) is not list or any(not isinstance(op, atlas_work_items.OperationState) for op in ready):
+                    stop("invalid_result")
+                if not check():
+                    stop(*stop_observation())
+                candidates = [op for op in ready if op.source_id in admitted_set and op.source_id not in done_ids]
+                selected = None
+                for candidate in candidates:
+                    if not candidate.ready or candidate.source_type != "atlas_work_item":
+                        stop("invalid_result")
+                    frame, error = observe("before_claim", candidate)
+                    problem = drift(frame, error)
+                    if problem:
+                        stop(*problem)
+                    expected = frame["trusted_expectation"]
+                    # A2 validates the complete trusted role graph and held
+                    # baseline before this comparison. A resumed completed run
+                    # needs no claim, role reservation, worker or result write.
+                    if set(expected["completed_roles_before"]) == {role["role_id"] for role in expected["roles"]}:
+                        done_ids.add(candidate.source_id)
+                        continue
+                    selected, before_claim_frame = candidate, frame
+                    break
+                if selected is None:
+                    stop("completed" if done_ids == admitted_set else "no_work",
+                         "completed" if done_ids == admitted_set else "no_work")
+                if not reserve("claim")["allowed"]:
+                    if state["cancelled"]:
+                        stop(*stop_observation())
+                    stop("budget_stop", "budget_stop")
+                identities.update(operation_id=selected.operation_id, source_id=selected.source_id)
+                selected_dict = copy.deepcopy(selected.to_dict())
+                effects["claim"] = {"attempted": False, "ack": "pending"}
+                emit("claim_intent")
+                if not check():
+                    stop(*stop_observation(), uncertain=True)
+                effects["claim"]["attempted"] = True
+                try:
+                    held = provider.claim(selected)
+                except Exception:
+                    effects["claim"]["ack"] = "unknown"
+                    stop("claim_unknown", uncertain=True)
+                effects["claim"]["ack"] = "acknowledged"
+                check()
+                if held is None:
+                    emit("claim_not_acquired")
+                    continue
+                if (not isinstance(held, atlas_work_items.OperationState)
+                    or held.source_id != selected.source_id or held.operation_id != selected.operation_id
+                    or held.source_type != selected.source_type):
+                    stop("queue_disagreement", uncertain=True)
+                held_dict = copy.deepcopy(held.to_dict())
+                # Cancellation may forbid launch but not this single claim
+                # observation or its subsequent already-held settlement.
+                check()
+                try:
+                    item, _ = queue_item()
+                    claim = copy.deepcopy(item.get("claim"))
+                    if (type(claim) is not dict or claim.get("operation") != selected_dict
+                        or claim.get("claimed_by") != provider.claimed_by
+                        or type(claim.get("claimed_at")) is not str or not claim["claimed_at"].strip()
+                        or atlas_work_items.item_state(item) not in atlas_work_items.ACTIVE_STATES):
+                        raise ValueError("fresh claim disagrees")
+                    identities["claim_key"] = digest(claim)
+                except Exception:
+                    stop("queue_disagreement", uncertain=True)
+                check()
+                emit("claimed")
+                frame, error = observe("after_claim", held, held_dict)
+                problem = drift(frame, error)
+                if not problem and frame["trusted_expectation"] != before_claim_frame["trusted_expectation"]:
+                    problem = ("invalid_result", "blocked")
+                held_frame = copy.deepcopy(frame) if not problem else None
+                if not check() and not problem:
+                    problem = stop_observation()
+                allowance = 0
+                if not problem:
+                    decision = reserve("launch")
+                    if not decision["allowed"]:
+                        problem = stop_observation() if state["cancelled"] else ("budget_stop", "budget_stop")
+                    else:
+                        allowance = decision["role_allowance"]
+                        effects["launch"] = {"attempted": False, "ack": "pending"}
+                        emit("launch_intent")
+                        if not check():
+                            problem = stop_observation()
+                no_launch = problem is not None
+                if no_launch:
+                    effects["launch"] = {"attempted": False, "ack": "not_attempted"}
+                    result = atlas_work_items.OperationResult(
+                        status="blocked", returncode=125,
+                        summary="Bounded supervisor did not launch this held claim.",
+                        evidence={"supervisor_no_launch": True},
+                    )
+                    original = result.to_dict()
+                else:
+                    try:
+                        worker = worker_factory(allowance)
+                    except Exception:
+                        # No worker was called; this claim is still safe to
+                        # settle once through the explicit no-launch path.
+                        no_launch, problem = True, ("invalid_result", "blocked")
+                        effects["launch"] = {"attempted": False, "ack": "not_attempted"}
+                        result = atlas_work_items.OperationResult(
+                            status="blocked", returncode=125,
+                            summary="Bounded supervisor did not launch this held claim.",
+                            evidence={"supervisor_no_launch": True},
+                        )
+                        original = result.to_dict()
+                    else:
+                        if not check():
+                            no_launch, problem = True, stop_observation()
+                            effects["launch"] = {"attempted": False, "ack": "not_attempted"}
+                            result = atlas_work_items.OperationResult(
+                                status="blocked", returncode=125,
+                                summary="Bounded supervisor did not launch this held claim.",
+                                evidence={"supervisor_no_launch": True},
+                            )
+                            original = result.to_dict()
+                        else:
+                            effects["launch"]["attempted"] = True
+                            try:
+                                result = worker.run(held, provider.store.path, cancel_event=token)
+                            except Exception:
+                                effects["launch"]["ack"] = "unknown"
+                                stop("launch_unknown", uncertain=True)
+                            effects["launch"]["ack"] = "acknowledged"
+                            check()
+                            if not isinstance(result, atlas_work_items.OperationResult):
+                                stop("invalid_result", uncertain=True)
+                            try:
+                                original = copy.deepcopy(result.to_dict())
+                                identities["result_sha256"] = digest(original)
+                            except Exception:
+                                stop("invalid_result", uncertain=True)
+                            evidence = original.get("evidence")
+                            invocation = evidence.get("process_invocation_id") if type(evidence) is dict else None
+                            if type(invocation) is str and invocation.strip():
+                                identities["invocation_id"] = invocation
+                            emit("worker_returned")
+                            after, error = observe("after_worker", held, held_dict)
+                            problem = drift(after, error)
+                            if not problem and after["trusted_expectation"] != held_frame["trusted_expectation"]:
+                                problem = ("invalid_result", "blocked")
+                            if not check() and not problem:
+                                problem = stop_observation()
+                identities["result_sha256"] = digest(original)
+                # Settlement always records the unchanged actual return (or the
+                # explicit no-launch result), even after cancellation/drift.
+                effects["result"] = {"attempted": False, "ack": "pending"}
+                emit("result_intent")
+                check()
+                effects["result"]["attempted"] = True
+                try:
+                    provider.record_result(held, result)
+                except Exception:
+                    effects["result"]["ack"] = "unknown"
+                    stop("result_unknown", uncertain=True)
+                effects["result"]["ack"] = "acknowledged"
+                check()
+                emit("result_acknowledged")
+                check()
+                try:
+                    item, by_id = queue_item()
+                    stored = copy.deepcopy(item.get("result"))
+                    fresh = provider.project(item, by_id)
+                    if (stored != original or digest(stored) != identities["result_sha256"]
+                        or fresh.source_id != held.source_id or fresh.operation_id != held.operation_id
+                        or fresh.state != original["status"] or result.to_dict() != original):
+                        raise ValueError("fresh result disagrees")
+                    if original["status"] in atlas_work_items.READY_STATES:
+                        if item.get("claim") is not None or not item.get("previous_claims") or item["previous_claims"][-1] != claim:
+                            raise ValueError("held claim was not exactly settled")
+                    elif item.get("claim") != claim:
+                        raise ValueError("held claim changed")
+                    identities["stored_result_sha256"] = digest(stored)
+                except Exception:
+                    stop("queue_disagreement", uncertain=True)
+                check()
+                uncertainty = item.get("process_uncertainty")
+                if type(uncertainty) is dict and uncertainty.get("status") == "unresolved":
+                    stop("process_uncertain", uncertain=True)
+                if no_launch:
+                    assessment = {"decision": "stop", "reason": None, "new_completed_roles": []}
+                else:
+                    assessment = _bounded_result_assessment(original, held_frame["trusted_expectation"])
+                    evidence = original["evidence"]
+                    if (type(evidence) is not dict or evidence.get("invocation_completed") is not True
+                        or evidence.get("termination_proved") is not True):
+                        stop("process_uncertain", uncertain=True)
+                    if len(assessment["new_completed_roles"]) > allowance:
+                        assessment = {"decision": "stop", "reason": "invalid_result", "new_completed_roles": []}
+                    observed += len(assessment["new_completed_roles"])
+                emit("claim_settled")
+                if not check() and not problem:
+                    problem = stop_observation()
+                if problem:
+                    stop(*problem)
+                if assessment["decision"] == "stop":
+                    stop(assessment["reason"] or "blocked", "failed" if assessment["reason"] == "failed" else "blocked")
+                if assessment["decision"] == "continue_candidate" and not fresh.ready:
+                    stop("queue_disagreement")
+                # The acknowledged claim_settled event precedes this only
+                # accepted progress update. No result envelope can reset it.
+                run = original["evidence"]["team_run"]
+                updated = {"run_id": run["run_id"], "completed_roles": sorted(original["evidence"]["completed_roles"])}
+                accepted_progress[held.source_id] = copy.deepcopy(updated)
+                progress[held.source_id] = copy.deepcopy(updated)
+                if assessment["decision"] == "done_candidate":
+                    done_ids.add(held.source_id)
+        except CycleStop as exc:
+            outcome, failure, unresolved = exc.outcome, exc.reason, exc.uncertain
+
+        if opened and healthy:
+            terminal = patch("terminal", failure, outcome)
+            terminal["unresolved"] = unresolved
+            try:
+                if unresolved:
+                    journal.append(terminal)
+                else:
+                    witness = journal.close(terminal)
+                    if (type(witness) is not tuple or len(witness) != 3
+                        or witness[0] != hashlib.sha256(inputs["queue_path"].encode("utf-8")).hexdigest()
+                        or witness[1] != inputs["cycle_id"] or type(witness[2]) is not str
+                        or re.fullmatch("[0-9a-f]{64}", witness[2]) is None):
+                        raise ValueError("invalid closure acknowledgment")
+            except Exception:
+                healthy, unresolved, witness = False, True, None
+                outcome, failure = "blocked", "receipt_unknown"
+        sample()
+    finally:
+        try:
+            journal.release()
+        except Exception:
+            unresolved, witness, outcome, failure = True, None, "blocked", "receipt_unknown"
+    return {"terminal_outcome": outcome, "unresolved": unresolved, "counters": counters(),
+            "elapsed_seconds": elapsed, "closure_witness": witness,
+            "progress_by_item": copy.deepcopy(accepted_progress), "failure": failure}
+
+
 def target_repos(path: str | None) -> list[str]:
     repo_file = common.RUNTIME_DIR / (path or "repos.txt")
     repos: list[str] = []
