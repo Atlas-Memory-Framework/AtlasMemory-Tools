@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import math
@@ -130,6 +131,692 @@ def _bounded_budget_reduce(limits: dict, state: dict, event: dict) -> dict:
         new_state["roles_reserved"] += allowance
         return {"state": new_state, "allowed": True, "role_allowance": allowance, "stop_reason": None}
     return {"state": new_state, "allowed": True, "role_allowance": 0, "stop_reason": None}
+
+
+def _bounded_result_assessment(result: dict, expected: dict) -> dict:
+    """Assess worker-returned JSON against caller-held trusted run expectations."""
+    expected_keys = {
+        "source_type", "source_id", "operation_id", "work_item_id", "template_id",
+        "template_workflow_kind", "request_workflow_kind", "run_id", "completed_roles_before",
+        "roles", "goal_required", "context_hash", "contract_hash",
+    }
+    invalid = {"decision": "stop", "reason": "invalid_result", "new_completed_roles": []}
+
+    def require(condition: bool, message: str) -> None:
+        if not condition:
+            raise ValueError(message)
+
+    def nonblank(value: object) -> bool:
+        return isinstance(value, str) and bool(value.strip())
+
+    def strings(value: object, *, nonempty: bool = False, unique: bool = False) -> bool:
+        return (isinstance(value, list) and (not nonempty or bool(value))
+                and all(nonblank(item) for item in value)
+                and (not unique or len(value) == len(set(value))))
+
+    def valid_hash(value: object) -> bool:
+        return (isinstance(value, str) and len(value) == 64
+                and all(ch in "0123456789abcdef" for ch in value))
+
+    def plain_json(value: object, seen: set[int] | None = None) -> bool:
+        if value is None or type(value) in (str, bool, int):
+            return True
+        if type(value) is float:
+            return math.isfinite(value)
+        if type(value) in (list, dict):
+            seen = seen if seen is not None else set()
+            identity = id(value)
+            if identity in seen:
+                return False
+            seen.add(identity)
+            if type(value) is list:
+                valid = all(plain_json(item, seen) for item in value)
+            else:
+                valid = all(type(key) is str and plain_json(item, seen) for key, item in value.items())
+            seen.remove(identity)
+            return valid
+        return False
+
+    require(type(expected) is dict and set(expected) == expected_keys, "expected keys must match contract")
+    for key in ("source_id", "operation_id", "work_item_id", "template_id", "template_workflow_kind"):
+        require(nonblank(expected[key]), f"expected {key} must be nonblank")
+    require(expected["source_type"] == "atlas_work_item", "unsupported source type")
+    require(expected["work_item_id"] == expected["source_id"], "work item/source identity mismatch")
+    require(nonblank(expected["request_workflow_kind"]) or expected["request_workflow_kind"] == "", "invalid request workflow kind")
+    require(expected["run_id"] is None or nonblank(expected["run_id"]), "invalid expected run id")
+    require(type(expected["goal_required"]) is bool, "goal_required must be boolean")
+    require(valid_hash(expected["context_hash"]) and valid_hash(expected["contract_hash"]), "invalid expected hash")
+    roles = expected["roles"]
+    require(type(roles) is list and bool(roles), "expected roles must be nonempty")
+    role_ids: list[str] = []
+    outputs: list[str] = []
+    role_by_id: dict[str, dict] = {}
+    for role in roles:
+        require(type(role) is dict and set(role) == {"role_id", "required_outputs", "consumes", "goal_gate"}, "invalid expected role record")
+        require(nonblank(role["role_id"]), "invalid expected role id")
+        require(strings(role["required_outputs"], nonempty=True, unique=True), "invalid expected outputs")
+        require(strings(role["consumes"], unique=True), "invalid expected consumes")
+        require(type(role["goal_gate"]) is bool, "invalid expected goal gate")
+        role_ids.append(role["role_id"])
+        outputs.extend(role["required_outputs"])
+        role_by_id[role["role_id"]] = role
+    require(len(role_ids) == len(set(role_ids)), "duplicate expected role id")
+    require(len(outputs) == len(set(outputs)), "duplicate expected output")
+    id_set = set(role_ids)
+    require(all(set(role["consumes"]).issubset(id_set) and role["role_id"] not in role["consumes"] for role in roles), "invalid expected dependency")
+    # Compute canonical template phases and reject cycles.
+    remaining, completed, phases = set(role_ids), set(), []
+    while remaining:
+        ready = [rid for rid in role_ids if rid in remaining and set(role_by_id[rid]["consumes"]).issubset(completed)]
+        require(bool(ready), "cyclic expected role graph")
+        phases.append(ready)
+        completed.update(ready)
+        remaining.difference_update(ready)
+    baseline = expected["completed_roles_before"]
+    require(strings(baseline, unique=True), "invalid expected completed baseline")
+    require(baseline == sorted(baseline), "expected completed baseline must be sorted")
+    baseline_set = set(baseline)
+    require(baseline_set.issubset(id_set), "baseline contains unknown role")
+    require(all(set(role_by_id[rid]["consumes"]).issubset(baseline_set) for rid in baseline), "baseline is not dependency closed")
+    require(expected["run_id"] is not None or not baseline_set, "fresh run must have an empty baseline")
+    gates = [role["role_id"] for role in roles if role["goal_gate"]]
+    require(not expected["goal_required"] or (len(gates) == 1 and gates[0] != "implementation"), "required goal must have one non-implementation gate")
+    if expected["goal_required"]:
+        gate = role_by_id[gates[0]]
+        require("implementation" not in id_set or "implementation" in gate["consumes"], "goal gate must consume implementation")
+        require("test-runner" not in id_set or "test-runner" in gate["consumes"], "goal gate must consume test-runner")
+    required_goal = (expected["template_workflow_kind"] in {"work-item", "review"}
+                     or expected["request_workflow_kind"] in {"work-item", "review"} or bool(gates))
+    require(expected["goal_required"] == required_goal, "goal_required formula mismatch")
+
+    def stop(reason: str) -> dict:
+        return {"decision": "stop", "reason": reason, "new_completed_roles": []}
+
+    try:
+        if type(result) is not dict or not plain_json(result) or set(result) != {"status", "returncode", "summary", "evidence"}:
+            return invalid
+        status, returncode, summary, evidence = (result[k] for k in ("status", "returncode", "summary", "evidence"))
+        if not isinstance(status, str) or type(returncode) is not int or not isinstance(summary, str) or type(evidence) is not dict:
+            return invalid
+        if status not in {"ready", "queued", "done", "failed", "blocked"}:
+            return invalid
+        required_evidence = {
+            "process_invocation_id", "invocation_completed", "termination_proved", "completed_roles_before",
+            "completed_roles", "attempted_roles", "team_roles", "team_run_status", "missing_outputs",
+            "goal_review_required", "goal_acceptance", "contract_hash", "team_run",
+        }
+        if not required_evidence.issubset(evidence):
+            return invalid
+        if not nonblank(evidence["process_invocation_id"]):
+            return invalid
+        if type(evidence["invocation_completed"]) is not bool or type(evidence["termination_proved"]) is not bool:
+            return invalid
+        if type(evidence["goal_review_required"]) is not bool or evidence["goal_review_required"] != expected["goal_required"]:
+            return invalid
+        if not isinstance(evidence["contract_hash"], str):
+            return invalid
+        if evidence["contract_hash"] != expected["contract_hash"]:
+            return invalid
+        if not strings(evidence["completed_roles_before"], unique=True) or set(evidence["completed_roles_before"]) != baseline_set:
+            return invalid
+        completed_roles = evidence["completed_roles"]
+        attempted = evidence["attempted_roles"]
+        team_roles = evidence["team_roles"]
+        if not strings(completed_roles, unique=True) or not strings(attempted, unique=True) or not strings(team_roles, nonempty=True, unique=True):
+            return invalid
+        if team_roles != role_ids or not set(completed_roles).issubset(id_set) or not set(attempted).issubset(id_set):
+            return invalid
+        completed_set, attempted_set = set(completed_roles), set(attempted)
+        if not baseline_set.issubset(completed_set) or not completed_set.issubset(attempted_set):
+            return invalid
+        goal = evidence["goal_acceptance"]
+        if type(goal) is not dict or set(goal) != {"verdict", "reason", "evidence", "role_id", "context_hash", "contract_hash"}:
+            return invalid
+        if goal["context_hash"] != expected["context_hash"] or goal["contract_hash"] != expected["contract_hash"]:
+            return invalid
+        if not isinstance(goal["verdict"], str) or not nonblank(goal["reason"]) or not strings(goal["evidence"]):
+            return invalid
+        if goal["role_id"] != (gates[0] if len(gates) == 1 else None):
+            return invalid
+        if goal["verdict"] not in {"missing", "pass", "fail", "inconclusive"}:
+            return invalid
+        if type(evidence["team_run"]) is not dict:
+            return invalid
+        run = evidence["team_run"]
+        for key in ("run_id", "template_id", "work_item_id", "workflow_kind", "status"):
+            if not nonblank(run.get(key)):
+                return invalid
+        if run["template_id"] != expected["template_id"] or run["work_item_id"] != expected["work_item_id"] or run["workflow_kind"] != expected["template_workflow_kind"]:
+            return invalid
+        if expected["run_id"] is not None:
+            if run["run_id"] != expected["run_id"]:
+                return invalid
+        elif run["run_id"] != atlas_work_items.safe_id(expected["work_item_id"]) + "-" + evidence["process_invocation_id"]:
+            return invalid
+        if type(run.get("roles")) is not list or len(run["roles"]) != len(roles):
+            return invalid
+        run_missing = {rid: role_by_id[rid]["required_outputs"] for rid in role_ids if rid not in completed_set}
+        if type(run.get("missing_outputs")) is not dict or run["missing_outputs"] != run_missing:
+            return invalid
+        if type(evidence["missing_outputs"]) is not dict or evidence["missing_outputs"] != run_missing:
+            return invalid
+        if run["status"] != evidence["team_run_status"] or evidence["team_run_status"] not in {"running", "complete"}:
+            return invalid
+        if (evidence["team_run_status"] == "running") != bool(run_missing):
+            return invalid
+        if run.get("role_phases") != phases:
+            return invalid
+        role_failure_reason = None
+        for entry, trusted_role in zip(run["roles"], roles):
+            if type(entry) is not dict or set(entry) != {"role_id", "status", "required_outputs", "completed_outputs", "contract_issues", "dependency_blockers", "goal_gate", "goal_review"}:
+                return invalid
+            rid = trusted_role["role_id"]
+            if entry["role_id"] != rid or entry["required_outputs"] != trusted_role["required_outputs"] or type(entry["goal_gate"]) is not bool or entry["goal_gate"] != trusted_role["goal_gate"]:
+                return invalid
+            if not strings(entry["completed_outputs"], unique=True) or not set(entry["completed_outputs"]).issubset(set(trusted_role["required_outputs"])):
+                return invalid
+            if not strings(entry["contract_issues"]) or not strings(entry["dependency_blockers"]):
+                return invalid
+            if entry["goal_review"] is not None and type(entry["goal_review"]) is not dict:
+                return invalid
+            if entry["goal_review"] is not None and _bounded_goal_review_issues(entry["goal_review"]):
+                return invalid
+            if rid not in attempted_set:
+                if entry["status"] != "pending" or entry["completed_outputs"] or entry["goal_review"] is not None or entry["contract_issues"]:
+                    return invalid
+            elif entry["status"] not in {"complete", "failed", "blocked", "pending", "running", "incomplete", "dry-run"}:
+                return invalid
+            if rid in completed_set:
+                if (entry["status"] != "complete" or set(entry["completed_outputs"]) != set(trusted_role["required_outputs"])
+                    or entry["contract_issues"] or not set(trusted_role["consumes"]).issubset(completed_set)):
+                    return invalid
+                if trusted_role["goal_gate"] and not _bounded_goal_review_valid(entry["goal_review"]):
+                    return invalid
+            if entry["status"] in {"failed", "blocked", "incomplete"} or entry["contract_issues"]:
+                if role_failure_reason is None:
+                    role_failure_reason = "failed" if entry["status"] != "blocked" else "blocked"
+        gate_result = next((role for role in run["roles"] if role["role_id"] in gates), None)
+        if status in {"ready", "queued"}:
+            cont = evidence.get("workflow_continuation")
+            if (type(cont) is not dict or set(cont) != {"reason", "next_status"}
+                or not nonblank(cont.get("reason")) or cont.get("next_status") != status):
+                return invalid
+            if evidence["team_run_status"] != "running" or not run_missing:
+                return invalid
+        else:
+            cont = None
+        if gate_result is not None and type(gate_result.get("goal_review")) is dict:
+            review = gate_result["goal_review"]
+            if goal["verdict"] != review["verdict"] or goal["reason"] != review["reason"] or goal["evidence"] != review["evidence"]:
+                return invalid
+        if goal["verdict"] in {"fail", "inconclusive"} and (
+            gate_result is None or type(gate_result.get("goal_review")) is not dict
+        ):
+            return invalid
+        if goal["verdict"] == "pass":
+            if (gate_result is None or not _bounded_goal_review_valid(gate_result.get("goal_review"))
+                or gate_result["goal_review"] != {k: goal[k] for k in ("verdict", "reason", "evidence")}):
+                return invalid
+        # Validate candidate-specific relationships before classifying any
+        # otherwise-valid result as a semantic stop (for example, no progress
+        # or uncertain process termination).
+        if status in {"ready", "queued"} and goal["verdict"] == "missing":
+            if not expected["goal_required"]:
+                return invalid
+            gate_id = gates[0]
+            if gate_id in attempted_set or gate_id in completed_set:
+                return invalid
+            gate_entry = next(role for role in run["roles"] if role["role_id"] == gate_id)
+            if gate_entry["status"] != "pending" or gate_entry["goal_review"] is not None:
+                return invalid
+        if status == "done":
+            if evidence["team_run_status"] != "complete" or run_missing or completed_set != id_set:
+                return invalid
+            if expected["goal_required"] and goal["verdict"] != "pass":
+                return invalid
+            gate_entry = next((role for role in run["roles"] if role["role_id"] in gates), None)
+            if expected["goal_required"] and (gate_entry is None or gate_entry["goal_review"] != {k: goal[k] for k in ("verdict", "reason", "evidence")}):
+                return invalid
+        if expected["goal_required"] and (goal["verdict"] in {"fail", "inconclusive"}
+            or (gate_result is not None and type(gate_result.get("goal_review")) is dict
+                and gate_result["goal_review"].get("verdict") in {"fail", "inconclusive"})):
+            return stop("goal_review_failed")
+        if not evidence["invocation_completed"] or not evidence["termination_proved"]:
+            return stop("process_uncertain")
+        if role_failure_reason is not None:
+            return stop(role_failure_reason)
+        if returncode != 0:
+            return stop("blocked" if status == "blocked" else "failed")
+        new_roles = sorted(completed_set - baseline_set)
+        if status in {"ready", "queued"}:
+            if not new_roles:
+                return stop("zero_progress")
+            return {"decision": "continue_candidate", "reason": None, "new_completed_roles": new_roles}
+        if status == "done":
+            return {"decision": "done_candidate", "reason": None, "new_completed_roles": new_roles}
+        return stop("blocked" if status == "blocked" else "failed")
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        return invalid
+
+
+def _bounded_goal_review_valid(review: object) -> bool:
+    return type(review) is dict and not _bounded_goal_review_issues(review) and review.get("verdict") == "pass"
+
+
+def _bounded_goal_review_issues(review: object) -> list[str]:
+    import atlas_workflows
+
+    if type(review) is not dict:
+        return ["goal review is not an object"]
+    return atlas_workflows.goal_review_issues(review)
+
+
+def _decode_cycle_pins(raw: bytes) -> dict:
+    """Decode and validate a pins-v1 JSON value without observing the filesystem."""
+    def reject(message: str) -> None:
+        raise ValueError(message)
+
+    if type(raw) is not bytes:
+        reject("pins input must be bytes")
+
+    def pairs_no_duplicates(pairs: list[tuple[str, object]]) -> dict:
+        value: dict = {}
+        for key, item in pairs:
+            if key in value:
+                reject("duplicate JSON object key")
+            value[key] = item
+        return value
+
+    def reject_constant(value: str) -> None:
+        reject(f"nonfinite JSON number: {value}")
+
+    try:
+        text = raw.decode("utf-8", errors="strict")
+        decoded = json.loads(text, object_pairs_hook=pairs_no_duplicates, parse_constant=reject_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError("pins must be one strict UTF-8 JSON object") from exc
+    if type(decoded) is not dict:
+        reject("pins root must be an object")
+
+    def exact(obj: object, keys: set[str], label: str) -> dict:
+        if type(obj) is not dict or set(obj) != keys:
+            reject(f"{label} has missing or extra keys")
+        return obj
+
+    def string(value: object, label: str, *, nonblank: bool = True) -> str:
+        if type(value) is not str or (nonblank and not value.strip()):
+            reject(f"{label} must be a string" + (" with nonblank content" if nonblank else ""))
+        return value
+
+    def array(value: object, label: str, *, nonempty: bool = False) -> list:
+        if type(value) is not list or (nonempty and not value):
+            reject(f"{label} must be a list" + (" with at least one item" if nonempty else ""))
+        return value
+
+    def ordered_unique(values: list, label: str, key=lambda value: value) -> None:
+        projected = [key(value) for value in values]
+        if projected != sorted(projected) or len(projected) != len(set(projected)):
+            reject(f"{label} must be sorted and unique")
+
+    def digest(value: object, label: str, *, nullable: bool = False) -> None:
+        if nullable and value is None:
+            return
+        if type(value) is not str or len(value) != 64 or any(ch not in "0123456789abcdef" for ch in value):
+            reject(f"{label} must be a lowercase SHA-256 digest" + (" or null" if nullable else ""))
+
+    def git_head(value: object, label: str) -> None:
+        if type(value) is not str or len(value) not in (40, 64) or any(ch not in "0123456789abcdef" for ch in value):
+            reject(f"{label} must be a lowercase full Git object id")
+
+    def path(value: object, label: str, *, absolute: bool) -> str:
+        value = string(value, label)
+        if "\x00" in value or "\\" in value or any(ch in value for ch in "*?[]:"):
+            reject(f"{label} contains a forbidden path character")
+        if absolute:
+            if not value.startswith("/") or value == "/" or value.endswith("/"):
+                reject(f"{label} must be a non-root absolute path without trailing slash")
+            components = value[1:].split("/")
+        else:
+            if value.startswith("/") or value.startswith("~") or value.endswith("/"):
+                reject(f"{label} must be a relative path without a home prefix or trailing slash")
+            components = value.split("/")
+        if any(part in ("", ".", "..") for part in components):
+            reject(f"{label} has a noncanonical component")
+        if not absolute and any(part == ".git" for part in components):
+            reject(f"{label} cannot name .git")
+        return value
+
+    root_keys = {"schema_version", "kind", "queue_path", "runtime", "execution_checkouts", "inputs", "admitted_item_ids", "item_closure", "template_source"}
+    exact(decoded, root_keys, "pins")
+    if type(decoded["schema_version"]) is not int or decoded["schema_version"] != 1:
+        reject("unsupported pins schema_version")
+    if decoded["kind"] != "atlas-local-supervisor-pins":
+        reject("unknown pins kind")
+    path(decoded["queue_path"], "queue_path", absolute=True)
+
+    runtime = exact(decoded["runtime"], {"checkout_path", "head"}, "runtime")
+    runtime_path = path(runtime["checkout_path"], "runtime.checkout_path", absolute=True)
+    git_head(runtime["head"], "runtime.head")
+
+    checkouts = array(decoded["execution_checkouts"], "execution_checkouts", nonempty=True)
+    checkout_paths = []
+    for checkout in checkouts:
+        checkout = exact(checkout, {"checkout_path", "head", "entry_changes"}, "execution checkout")
+        checkout["checkout_path"] = path(checkout["checkout_path"], "execution checkout path", absolute=True)
+        git_head(checkout["head"], "execution checkout head")
+        checkout_paths.append(checkout["checkout_path"])
+        entries = array(checkout["entry_changes"], "entry_changes")
+        for entry in entries:
+            entry = exact(entry, {"path", "index_sha256", "worktree_sha256", "index_state", "worktree_state"}, "entry change")
+            entry["path"] = path(entry["path"], "entry path", absolute=False)
+            digest(entry["index_sha256"], "index_sha256", nullable=True)
+            digest(entry["worktree_sha256"], "worktree_sha256", nullable=True)
+            index_state, worktree_state = entry["index_state"], entry["worktree_state"]
+            if type(index_state) is not str or type(worktree_state) is not str:
+                reject("entry states must be strings")
+            if index_state not in {"unchanged", "added", "modified", "deleted", "untracked"}:
+                reject("unknown index_state")
+            if worktree_state not in {"unchanged", "modified", "deleted", "untracked"}:
+                reject("unknown worktree_state")
+            index_present = index_state in {"unchanged", "added", "modified"}
+            worktree_present = worktree_state in {"unchanged", "modified", "untracked"}
+            if (entry["index_sha256"] is not None) != index_present or (entry["worktree_sha256"] is not None) != worktree_present:
+                reject("entry state contradicts declared digest presence")
+            if worktree_state == "untracked" and index_state != "untracked":
+                reject("untracked worktree entry requires an untracked index state")
+            if index_state == "untracked" and worktree_state != "untracked":
+                reject("untracked index entry has contradictory worktree state")
+            if index_state == "deleted" and worktree_state not in {"deleted", "untracked"}:
+                reject("deleted index entry has contradictory worktree state")
+        ordered_unique(entries, "entry_changes", lambda entry: entry["path"])
+    ordered_unique(checkouts, "execution_checkouts", lambda checkout: checkout["checkout_path"])
+
+    inputs = array(decoded["inputs"], "inputs", nonempty=True)
+    for item in inputs:
+        item = exact(item, {"kind", "path", "sha256"}, "input")
+        if type(item["kind"]) is not str or item["kind"] not in {"plan", "spec", "role_command_config", "team_template", "registry", "agent_instruction", "entry_file"}:
+            reject("unknown input kind")
+        item["path"] = path(item["path"], "input path", absolute=True)
+        digest(item["sha256"], "input sha256")
+    ordered_unique(inputs, "inputs", lambda item: item["path"])
+    input_paths = {item["path"] for item in inputs}
+    entry_file_inputs = {item["path"]: item for item in inputs if item["kind"] == "entry_file"}
+    input_digests = [item["sha256"] for item in inputs]
+    if len(input_digests) != len(set(input_digests)):
+        reject("input digests must be unique")
+    if sum(item["kind"] == "role_command_config" for item in inputs) != 1:
+        reject("exactly one role_command_config input is required")
+    for checkout in checkouts:
+        for entry in checkout["entry_changes"]:
+            changed_present = (entry["worktree_sha256"] is not None and
+                               (entry["index_state"] != "unchanged" or entry["worktree_state"] != "unchanged"))
+            declared = checkout["checkout_path"].rstrip("/") + "/" + entry["path"]
+            if changed_present and declared not in input_paths:
+                reject("changed present entry file must be declared as an input")
+            if changed_present and not any(item["path"] == declared and item["kind"] == "entry_file" for item in inputs):
+                reject("changed present entry file must use entry_file input kind")
+            if changed_present and entry_file_inputs[declared]["sha256"] != entry["worktree_sha256"]:
+                reject("entry_file input digest must match declared worktree digest")
+
+    admitted = array(decoded["admitted_item_ids"], "admitted_item_ids", nonempty=True)
+    for item_id in admitted:
+        string(item_id, "admitted item id")
+    ordered_unique(admitted, "admitted_item_ids")
+
+    closure = array(decoded["item_closure"], "item_closure", nonempty=True)
+    for item in closure:
+        item = exact(item, {"item_id", "operation_id", "execution_checkout", "depends_on", "immutable_sha256"}, "closure item")
+        string(item["item_id"], "closure item_id")
+        string(item["operation_id"], "closure operation_id")
+        path(item["execution_checkout"], "closure execution_checkout", absolute=True)
+        deps = array(item["depends_on"], "depends_on")
+        for dependency in deps:
+            string(dependency, "dependency id")
+        ordered_unique(deps, "depends_on")
+        digest(item["immutable_sha256"], "immutable_sha256")
+    ordered_unique(closure, "item_closure", lambda item: item["item_id"])
+    closure_ids = [item["item_id"] for item in closure]
+    operation_ids = [item["operation_id"] for item in closure]
+    if len(operation_ids) != len(set(operation_ids)):
+        reject("closure operation ids must be unique")
+    closure_by_id = {item["item_id"]: item for item in closure}
+    if not set(admitted).issubset(closure_by_id):
+        reject("every admitted item must exist in closure")
+    if not set(item["execution_checkout"] for item in closure).issubset(set(checkout_paths)):
+        reject("every closure checkout must be enumerated")
+    for item in closure:
+        if not set(item["depends_on"]).issubset(closure_by_id):
+            reject("dangling closure dependency")
+    reachable: set[str] = set()
+    complete: set[str] = set()
+    for admitted_id in admitted:
+        if admitted_id in complete:
+            continue
+        active: set[str] = {admitted_id}
+        stack: list[tuple[str, int]] = [(admitted_id, 0)]
+        while stack:
+            item_id, next_dependency = stack[-1]
+            dependencies = closure_by_id[item_id]["depends_on"]
+            if next_dependency == len(dependencies):
+                stack.pop()
+                active.remove(item_id)
+                complete.add(item_id)
+                reachable.add(item_id)
+                continue
+            dependency = dependencies[next_dependency]
+            stack[-1] = (item_id, next_dependency + 1)
+            if dependency in active:
+                reject("closure dependency cycle")
+            if dependency not in complete:
+                active.add(dependency)
+                stack.append((dependency, 0))
+    if reachable != set(closure_ids):
+        reject("item_closure must be exactly the complete admitted dependency closure")
+
+    source = exact(decoded["template_source"], {"mode", "path", "candidates"}, "template_source")
+    if type(source["mode"]) is not str or source["mode"] not in {"directory", "file"}:
+        reject("unknown template source mode")
+    source["path"] = path(source["path"], "template_source.path", absolute=True)
+    candidates = array(source["candidates"], "template_source.candidates", nonempty=True)
+    for candidate in candidates:
+        path(candidate, "template candidate", absolute=True)
+    ordered_unique(candidates, "template candidates")
+    templates = {item["path"] for item in inputs if item["kind"] == "team_template"}
+    if source["mode"] == "file":
+        if candidates != [source["path"]] or templates != {source["path"]}:
+            reject("file template source must name exactly one declared team_template input")
+    else:
+        for candidate in candidates:
+            parent, _, basename = candidate.rpartition("/")
+            if parent != source["path"] or not basename.endswith(".json") or candidate not in templates:
+                reject("directory candidates must be immediate declared JSON template inputs")
+        if not templates.issubset(set(candidates)):
+            reject("every team_template input must be a directory candidate")
+
+    return copy.deepcopy(decoded)
+
+
+def _decode_cycle_receipt(raw: bytes) -> list[dict]:
+    """Decode strict receipt-v1 JSONL while preserving every recorded observation."""
+    if type(raw) is not bytes or not raw or not raw.endswith(b"\n") or b"\r" in raw:
+        raise ValueError("receipt must be nonempty LF-terminated bytes without CR")
+    event_keys = {
+        "schema_version", "kind", "queue_path", "queue_key", "cycle_id", "seq", "event",
+        "elapsed_seconds", "prior_event_acknowledged", "initialization_ack", "pins_sha256",
+        "admitted_fingerprints", "limits", "counters", "operation_id", "source_id", "claim_key",
+        "invocation_id", "effects", "result_sha256", "stored_result_sha256", "controller_reason",
+        "terminal_outcome", "unresolved",
+    }
+    limit_keys = {"max_steps", "max_claims", "max_roles", "role_max", "cycle_seconds", "worker_timeout_seconds", "worker_termination_grace_seconds", "stop_file"}
+    counter_keys = {"steps", "claims_reserved", "roles_reserved", "observed_completed_roles"}
+    effect_keys = {"claim", "launch", "result"}
+    reason_values = {
+        "no_work", "budget_stop", "stop", "deadline", "signal", "stop_inspection_error", "claim_unknown",
+        "launch_unknown", "result_unknown", "receipt_unknown", "queue_disagreement", "process_uncertain",
+        "invalid_result", "goal_review_failed", "zero_progress", "input_changed", "out_of_scope_change",
+        "completed", "blocked", "failed",
+    }
+    event_values = {"opened", "step_started", "claim_intent", "claimed", "claim_not_acquired", "launch_intent", "worker_returned", "result_intent", "result_acknowledged", "claim_settled", "terminal", "closed"}
+    terminal_values = {None, "no_work", "budget_stop", "cancelled", "blocked", "failed", "input_changed", "completed"}
+
+    def reject(message: str) -> None:
+        raise ValueError(message)
+
+    def parse_pairs(pairs: list[tuple[str, object]]) -> dict:
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                reject("duplicate receipt JSON key")
+            value[key] = item
+        return value
+
+    def bad_constant(value: str) -> None:
+        reject(f"nonfinite receipt JSON number: {value}")
+
+    def exact(obj: object, keys: set[str], label: str) -> dict:
+        if type(obj) is not dict or set(obj) != keys:
+            reject(f"{label} has missing or extra keys")
+        return obj
+
+    def sha(value: object, label: str) -> None:
+        if type(value) is not str or len(value) != 64 or any(ch not in "0123456789abcdef" for ch in value):
+            reject(f"{label} must be a lowercase SHA-256 digest")
+
+    def absolute_path(value: object, label: str) -> None:
+        if type(value) is not str or not value.strip() or not value.startswith("/") or value == "/" or value.endswith("/"):
+            reject(f"{label} must be a non-root absolute path")
+        if "\x00" in value or "\\" in value or any(ch in value for ch in "*?[]:"):
+            reject(f"{label} contains forbidden path characters")
+        if any(part in ("", ".", "..") for part in value[1:].split("/")):
+            reject(f"{label} has a noncanonical path component")
+
+    def nonblank(value: object, label: str) -> None:
+        if type(value) is not str or not value.strip():
+            reject(f"{label} must be a nonblank string")
+
+    def finite_number(value: object, label: str, *, positive: bool = False) -> None:
+        if type(value) not in (int, float) or (type(value) is float and not math.isfinite(value)):
+            reject(f"{label} must be finite numeric data")
+        if value < 0 or (positive and value <= 0):
+            reject(f"{label} is outside its allowed range")
+
+    def integer(value: object, label: str, minimum: int = 0) -> None:
+        if type(value) is not int or value < minimum:
+            reject(f"{label} must be an integer >= {minimum}")
+
+    def parse_line(line: bytes) -> dict:
+        if not line.strip():
+            reject("receipt contains a blank line")
+        try:
+            value = json.loads(line.decode("utf-8", errors="strict"), object_pairs_hook=parse_pairs, parse_constant=bad_constant)
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+            raise ValueError("receipt line is not strict UTF-8 JSON") from exc
+        return exact(value, event_keys, "receipt event")
+
+    try:
+        events = [parse_line(line) for line in raw[:-1].split(b"\n")]
+    except RecursionError as exc:
+        raise ValueError("receipt nesting is too deep") from exc
+    previous = None
+    stable_fields = None
+    prior_elapsed = 0
+    prior_counters = None
+    for index, event in enumerate(events):
+        if type(event["schema_version"]) is not int or event["schema_version"] != 1:
+            reject("unsupported receipt schema version")
+        if (event["kind"] != "atlas-local-supervisor-event" or type(event["event"]) is not str
+            or event["event"] not in event_values):
+            reject("unknown receipt kind or event")
+        absolute_path(event["queue_path"], "queue_path")
+        sha(event["queue_key"], "queue_key")
+        if event["queue_key"] != hashlib.sha256(event["queue_path"].encode("utf-8")).hexdigest():
+            reject("queue_key does not match queue_path")
+        if type(event["cycle_id"]) is not str or len(event["cycle_id"]) != 32 or any(ch not in "0123456789abcdef" for ch in event["cycle_id"]):
+            reject("cycle_id must be 32 lowercase hexadecimal characters")
+        integer(event["seq"], "seq")
+        if event["seq"] != index:
+            reject("receipt sequence must begin at zero and be consecutive")
+        if event["prior_event_acknowledged"] is not None:
+            integer(event["prior_event_acknowledged"], "prior_event_acknowledged")
+        if event["prior_event_acknowledged"] != (None if previous is None else previous["seq"]):
+            reject("receipt prior acknowledgment does not match the prior sequence")
+        if type(event["initialization_ack"]) is not str or event["initialization_ack"] != "acknowledged":
+            reject("receipt initialization acknowledgment is invalid")
+        finite_number(event["elapsed_seconds"], "elapsed_seconds")
+        if event["elapsed_seconds"] < prior_elapsed:
+            reject("receipt elapsed time cannot decrease")
+        sha(event["pins_sha256"], "pins_sha256")
+
+        fingerprints = event["admitted_fingerprints"]
+        if type(fingerprints) is not dict or not fingerprints:
+            reject("admitted_fingerprints must be a nonempty object")
+        for item_id, fingerprint in fingerprints.items():
+            nonblank(item_id, "fingerprint item id")
+            sha(fingerprint, "item fingerprint")
+
+        limits = exact(event["limits"], limit_keys, "limits")
+        for name in ("max_steps", "max_claims", "max_roles"):
+            integer(limits[name], name, 1)
+        integer(limits["role_max"], "role_max", 1)
+        if limits["role_max"] > 100:
+            reject("role_max cannot exceed 100")
+        finite_number(limits["cycle_seconds"], "cycle_seconds", positive=True)
+        finite_number(limits["worker_timeout_seconds"], "worker_timeout_seconds", positive=True)
+        finite_number(limits["worker_termination_grace_seconds"], "worker_termination_grace_seconds")
+        absolute_path(limits["stop_file"], "stop_file")
+
+        counters = exact(event["counters"], counter_keys, "counters")
+        for name in counter_keys:
+            integer(counters[name], name)
+        if counters["steps"] > limits["max_steps"] or counters["claims_reserved"] > limits["max_claims"] or counters["roles_reserved"] > limits["max_roles"]:
+            reject("receipt counter exceeds configured budget")
+        if counters["observed_completed_roles"] > counters["roles_reserved"]:
+            reject("observed roles cannot exceed reserved roles")
+        if prior_counters is not None and any(counters[name] < prior_counters[name] for name in counter_keys):
+            reject("receipt counters cannot decrease")
+
+        for name in ("operation_id", "source_id", "invocation_id"):
+            value = event[name]
+            if value is not None:
+                nonblank(value, name)
+        claim_key = event["claim_key"]
+        if claim_key is not None:
+            sha(claim_key, "claim_key")
+        effects = exact(event["effects"], effect_keys, "effects")
+        for effect_name in effect_keys:
+            effect = exact(effects[effect_name], {"attempted", "ack"}, f"{effect_name} effect")
+            if (type(effect["attempted"]) is not bool or type(effect["ack"]) is not str
+                or effect["ack"] not in {"not_attempted", "pending", "acknowledged", "unknown"}):
+                reject(f"invalid {effect_name} effect type or acknowledgment")
+            if ((effect["ack"] == "not_attempted" and effect["attempted"])
+                or (effect["ack"] in {"acknowledged", "unknown"} and not effect["attempted"])
+                or (effect["ack"] == "pending" and effect["attempted"])):
+                reject(f"inconsistent {effect_name} effect observation")
+        for name in ("result_sha256", "stored_result_sha256"):
+            if event[name] is not None:
+                sha(event[name], name)
+        reason = event["controller_reason"]
+        if reason is not None and (type(reason) is not str or reason not in reason_values):
+            reject("unknown controller_reason")
+        if event["terminal_outcome"] is not None and type(event["terminal_outcome"]) is not str:
+            reject("terminal_outcome must be a string or null")
+        if event["terminal_outcome"] not in terminal_values:
+            reject("unknown terminal_outcome")
+        if type(event["unresolved"]) is not bool:
+            reject("unresolved must be a boolean")
+
+        if stable_fields is None:
+            stable_fields = {
+                "queue_path": event["queue_path"], "queue_key": event["queue_key"], "cycle_id": event["cycle_id"],
+                "initialization_ack": event["initialization_ack"], "pins_sha256": event["pins_sha256"],
+                "admitted_fingerprints": event["admitted_fingerprints"], "limits": event["limits"],
+            }
+        elif any(event[name] != stable_fields[name] for name in stable_fields):
+            reject("receipt identity, pins, admission, or limits changed")
+        previous = event
+        prior_elapsed = event["elapsed_seconds"]
+        prior_counters = counters
+    return copy.deepcopy(events)
 
 
 def target_repos(path: str | None) -> list[str]:
