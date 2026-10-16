@@ -1,8 +1,9 @@
 """Deterministic, opt-in local work sizing and fixed role routing.
 
 File scope uses a conservative path rule: paths need an extension, except the
-conventional extensionless files Makefile, LICENSE, and Dockerfile. The helper
-does not inspect a checkout to guess whether a path names a file.
+conventional extensionless files and explicitly maintained extensionless paths
+listed below. The helper does not inspect a checkout to guess whether a path
+names a file.
 """
 
 from __future__ import annotations
@@ -28,6 +29,9 @@ COMPLEXITY_FLAGS = {
     "cross_component_protocol",
 }
 EXTENSIONLESS_FILES = {"Makefile", "LICENSE", "Dockerfile"}
+MAINTAINED_EXTENSIONLESS_PATHS = {
+    "templates/local-automation-runtime/atlas-agent-orchestrator",
+}
 FIXED_PURPOSES = {
     "implementation": "implementation",
     "test-runner": "validation",
@@ -76,7 +80,11 @@ def _file_path(value: str) -> bool:
     if any(part in {"", ".", ".."} for part in parts):
         return False
     file_path = PurePosixPath(value)
-    return bool(file_path.suffix) or file_path.name in EXTENSIONLESS_FILES
+    return (
+        bool(file_path.suffix)
+        or file_path.name in EXTENSIONLESS_FILES
+        or value in MAINTAINED_EXTENSIONLESS_PATHS
+    )
 
 
 def _role_records(roles: list[dict[str, Any]] | None, reasons: list[str]) -> list[dict[str, Any]]:

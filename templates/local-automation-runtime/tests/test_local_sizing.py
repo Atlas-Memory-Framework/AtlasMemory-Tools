@@ -166,6 +166,104 @@ class LocalSizingTests(unittest.TestCase):
             sizing.qualify(make_context(paths=["src/a.py", "src/a.py"]))["status"], "blocked"
         )
 
+    def test_exact_extensionless_orchestrator_path_is_accepted_without_broadening_paths(self) -> None:
+        orchestrator = "templates/local-automation-runtime/atlas-agent-orchestrator"
+        self.assertEqual(sizing.qualify(make_context(paths=[orchestrator]))["status"], "qualified")
+
+        accepted_suffixes = (orchestrator + ".py", orchestrator + ".sh")
+        for path in accepted_suffixes:
+            with self.subTest(suffixed_path=path):
+                self.assertEqual(sizing.qualify(make_context(paths=[path]))["status"], "qualified")
+
+        refused = (
+            "templates/local-automation-runtime/Atlas-agent-orchestrator",
+            orchestrator + "-extra",
+            "atlas-agent-orchestrator",
+            "other/atlas-agent-orchestrator",
+            "templates/local-automation-runtime/atlas-agent-orchestrator-sibling",
+            "/" + orchestrator,
+            "~/" + orchestrator,
+            "templates/local-automation-runtime/../atlas-agent-orchestrator",
+            "templates/local-automation-runtime/./atlas-agent-orchestrator",
+            "templates//local-automation-runtime/atlas-agent-orchestrator",
+            "templates/local-automation-runtime/atlas-agent-orchestrator/",
+            "templates/local-automation-runtime/atlas-agent-orchestrator*",
+            "templates/local-automation-runtime/atlas-agent-orchestrator:stream",
+            "templates\\local-automation-runtime\\atlas-agent-orchestrator",
+        )
+        for path in refused:
+            with self.subTest(refused_path=path):
+                self.assertEqual(sizing.qualify(make_context(paths=[path]))["status"], "blocked")
+
+    def test_extensionless_orchestrator_retains_normal_sizing_and_contract_guards(self) -> None:
+        path = "templates/local-automation-runtime/atlas-agent-orchestrator"
+        four = [path, "src/a.py", "src/b.py", "docs/decision.md"]
+        criteria = ["First behavior is observable.", "Second behavior is observable.", "Third behavior is observable."]
+        exact = sizing.qualify(make_context(paths=four, criteria=criteria, interfaces=["local routing API"]))
+        self.assertEqual(exact["status"], "qualified")
+        self.assertEqual(exact["observed_counts"]["write_scope_files"], 4)
+        self.assertEqual(exact["observed_counts"]["acceptance_criteria"], 3)
+        self.assertEqual(exact["observed_counts"]["changed_interfaces"], 1)
+
+        for context in (
+            make_context(paths=[path, "src/a.py", "src/b.py", "docs/decision.md", "src/c.py"]),
+            make_context(
+                paths=[path],
+                criteria=[
+                    "First observable behavior is preserved.",
+                    "Second observable behavior is preserved.",
+                    "Third observable behavior is preserved.",
+                    "Fourth observable behavior is preserved.",
+                ],
+            ),
+            make_context(paths=[path], interfaces=["one", "two"]),
+            make_context(paths=[path], questions=["Which route is authoritative?"]),
+            make_context(paths=[path], flags=["security_or_authority"]),
+        ):
+            with self.subTest(context=context):
+                self.assertNotEqual(sizing.qualify(context)["status"], "qualified")
+
+        malformed = make_context(paths=[path])
+        malformed["local_execution_v1"]["model"] = "gpt-6.1-sol"
+        self.assertEqual(sizing.qualify(malformed)["status"], "blocked")
+        route = sizing.qualify(
+            make_context(paths=[path], purposes={"implementation": "implementation"}),
+            roles=[{"role_id": "implementation"}],
+        )
+        self.assertEqual(route["assignments"]["implementation"]["model"], "gpt-6-luna")
+        self.assertEqual(route["assignments"]["implementation"]["reasoning"], "medium")
+        with self.assertRaisesRegex(ValueError, "no qualified local assignment"):
+            sizing.assignment_for_task(
+                {"role_id": "implementation", "work_item_context": make_context(paths=[path] * 5)}
+            )
+
+    def test_actual_du_01_02_three_path_packet_is_classified_after_path_correction(self) -> None:
+        context = make_context(
+            paths=[
+                "templates/local-automation-runtime/atlas-agent-orchestrator",
+                "templates/local-automation-runtime/tests/test_atlas_local_supervisor.py",
+                "docs/local-supervisor.md",
+            ],
+            purposes={
+                "implementation": "implementation",
+                "code-review": "review",
+                "goal-review": "goal-review",
+            },
+            interfaces=["Existing local orchestrator finite-cycle contract"],
+        )
+        roles = [
+            {"role_id": "implementation"},
+            {"role_id": "code-review"},
+            {"role_id": "goal-review"},
+        ]
+        result = sizing.qualify(context, roles=roles)
+        self.assertEqual(result["status"], "qualified", result["reasons"])
+        self.assertEqual(result["observed_counts"]["write_scope_files"], 3)
+        self.assertEqual(result["assignments"]["implementation"]["model"], "gpt-6-luna")
+        self.assertEqual(result["assignments"]["implementation"]["reasoning"], "medium")
+        self.assertEqual(result["assignments"]["code-review"]["model"], "gpt-6.1-sol")
+        self.assertEqual(result["assignments"]["goal-review"]["reasoning"], "high")
+
     def test_questions_and_complexity_flags_require_decomposition_before_coding(self) -> None:
         purposes = {"implementation": "implementation", "scope-decomposer": "decomposition"}
         roles = [{"role_id": "implementation"}, {"role_id": "scope-decomposer"}]
