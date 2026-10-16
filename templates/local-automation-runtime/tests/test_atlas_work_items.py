@@ -203,7 +203,8 @@ class AtlasWorkItemProviderTests(unittest.TestCase):
             worker = self.work_items.LocalCommandOperationWorker([str(root / "missing-command")], jobs_dir=root / "jobs")
             self.work_items.run_worker_daemon_once(provider, worker)
             item = self.read_items(store_path)[0]
-            self.assertEqual(item["status"], "failed")
+            self.assertEqual(item["status"], "blocked")
+            self.assertEqual(item["process_uncertainty"]["status"], "unresolved")
             self.assertNotEqual(item["result"]["returncode"], 0)
 
     def test_ready_work_item_projects_to_operation_state(self) -> None:
@@ -602,10 +603,11 @@ class AtlasWorkItemProviderTests(unittest.TestCase):
             worker = self.work_items.LocalCommandOperationWorker(
                 [sys.executable, "-c", child], jobs_dir=root / "jobs",
                 templates_dir=ROOT / "team-templates")
-            result = worker.run(operation, root / "absent-store.json")
+            store_path = root / "work-items.json"
+            self.write_store(store_path, [{"id": "WI-PARSE-ERROR", "status": "running", "state": "running"}])
+            result = worker.run(operation, store_path)
             self.assertTrue(result.evidence.get("workflow_result_error"))
             self.assertEqual(result.status, "blocked")
-            store_path = root / "work-items.json"
             self.write_store(store_path, [{"id": "WI-PARSE-ERROR", "status": "blocked", "result": result.to_dict()}])
             before = store_path.read_bytes()
             inspector = ROOT / "atlas-agent-work-item-inspect"
@@ -874,6 +876,328 @@ class AtlasWorkItemProviderTests(unittest.TestCase):
         self.assertEqual(after[0]["previous_claims"][0]["claimed_by"], "old-worker")
         self.assertEqual(after[0]["evidence"][0]["type"], "requeue")
         self.assertEqual(after[1]["status"], "running")
+
+    def test_cancel_before_start_does_not_launch_process(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_path = root / "work-items.json"
+            self.write_store(store_path, [{"id": "WI-CANCEL", "status": "running", "state": "running"}])
+            operation = self.work_items.AtlasWorkItemOperationProvider(self.work_items.AtlasWorkItemStore(store_path)).operation_states()[0]
+            cancel = __import__("threading").Event()
+            cancel.set()
+            worker = self.work_items.LocalCommandOperationWorker([sys.executable, "-c", "raise SystemExit(99)"], jobs_dir=root / "jobs")
+            with mock.patch.object(self.work_items.subprocess, "Popen", side_effect=AssertionError("must not launch")):
+                result = worker.run(operation, store_path, cancel_event=cancel)
+            self.assertTrue(result.evidence["cancelled_before_start"])
+            self.assertEqual(self.read_items(store_path)[0]["status"], "running")
+
+    def test_timeout_kills_nested_process_group_and_keeps_partial_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_path = root / "work-items.json"
+            self.write_store(store_path, [{"id": "WI-TREE", "status": "running", "state": "running"}])
+            operation = self.work_items.AtlasWorkItemOperationProvider(self.work_items.AtlasWorkItemStore(store_path)).operation_states()[0]
+            grandchild_file = root / "grandchild.json"
+            grandchild = "import json,os,pathlib,signal,sys,time;p=pathlib.Path(sys.argv[1]);signal.signal(signal.SIGTERM,signal.SIG_IGN);s=open(f'/proc/{os.getpid()}/stat').read();p.write_text(json.dumps({'pid':os.getpid(),'start':s[s.rfind(')')+2:].split()[19]}));time.sleep(30)"
+            child = ("import subprocess,sys,time;sys.stdout.buffer.write(b'x'*200000);sys.stdout.buffer.flush();print('partial-output',flush=True); "
+                f"subprocess.Popen([sys.executable,'-c',{grandchild!r},{str(grandchild_file)!r}]); "
+                f"deadline=time.monotonic()+3; "
+                f"exec(\"while time.monotonic()<deadline and not __import__('pathlib').Path({str(grandchild_file)!r}).exists(): time.sleep(.01)\"); time.sleep(30)")
+            worker = self.work_items.LocalCommandOperationWorker([sys.executable, "-c", child], jobs_dir=root / "jobs", timeout_seconds=0.6, termination_grace_seconds=0.1)
+            start = __import__("time").monotonic()
+            real_popen = self.work_items.subprocess.Popen
+            held = []
+            def launch_tree(*args, **kwargs):
+                proc = real_popen(*args, **kwargs)
+                held.append(proc)
+                return proc
+            try:
+                with mock.patch.object(self.work_items.subprocess, "Popen", side_effect=launch_tree):
+                    result = worker.run(operation, store_path)
+                elapsed = __import__("time").monotonic() - start
+                output = Path(result.evidence["output_path"]).read_bytes()
+                persisted = self.read_items(store_path)[0]
+                spawned = json.loads(grandchild_file.read_text(encoding="utf-8"))
+                def process_state(pid: int):
+                    try:
+                        raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+                        fields = raw[raw.rfind(")") + 2:].split()
+                        return fields[0], fields[19]
+                    except (OSError, IndexError):
+                        return None
+                deadline = __import__("time").monotonic() + 1
+                while __import__("time").monotonic() < deadline and process_state(spawned["pid"]) not in (None, ("Z", spawned["start"])):
+                    __import__("time").sleep(0.01)
+                self.assertIn(process_state(spawned["pid"]), (None, ("Z", spawned["start"])))
+                self.assertEqual(process_state(result.evidence["process_pid"]), None)
+                self.assertTrue(result.evidence["process_shutdown"]["term_sent"])
+                self.assertTrue(result.evidence["process_shutdown"]["kill_sent"])
+                self.assertTrue(result.evidence["process_shutdown"]["leader_reaped"])
+            finally:
+                if held and held[0].returncode is None:
+                    try:
+                        __import__("os").killpg(held[0].pid, __import__("signal").SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        held[0].wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if grandchild_file.exists():
+                    try:
+                        spawned = json.loads(grandchild_file.read_text(encoding="utf-8"))
+                        state = process_state(spawned["pid"])
+                        if state and state[1] == spawned["start"] and state[0] != "Z":
+                            __import__("os").kill(spawned["pid"], __import__("signal").SIGKILL)
+                    except (OSError, ValueError, NameError, KeyError):
+                        pass
+        self.assertLess(elapsed, 2.5)
+        self.assertIn(b"partial-output", output)
+        self.assertGreaterEqual(len(output), 200000)
+        self.assertTrue(result.evidence["timed_out"])
+        self.assertEqual(result.status, "blocked")
+        self.assertEqual(persisted["process_uncertainty"]["status"], "unresolved")
+
+    def test_cancel_during_execution_stops_held_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_path = root / "work-items.json"
+            self.write_store(store_path, [{"id": "WI-CANCEL-LIVE", "status": "running", "state": "running"}])
+            operation = self.work_items.AtlasWorkItemOperationProvider(self.work_items.AtlasWorkItemStore(store_path)).operation_states()[0]
+            cancel = __import__("threading").Event()
+            worker = self.work_items.LocalCommandOperationWorker([sys.executable, "-c", "import time;print('cancel-output',flush=True);time.sleep(30)"],
+                jobs_dir=root / "jobs", timeout_seconds=5, termination_grace_seconds=0.1)
+            timer = __import__("threading").Timer(0.2, cancel.set)
+            timer.start()
+            try:
+                result = worker.run(operation, store_path, cancel_event=cancel)
+                output = Path(result.evidence["output_path"]).read_bytes()
+            finally:
+                timer.cancel()
+        self.assertTrue(result.evidence["cancelled"])
+        self.assertEqual(result.status, "blocked")
+        self.assertTrue(result.evidence["process_shutdown"]["leader_reaped"])
+        self.assertIn(b"cancel-output", output)
+
+    def test_normal_large_output_completes_without_pipe_deadlock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_path = root / "work-items.json"
+            self.write_store(store_path, [{"id": "WI-LARGE", "status": "running", "state": "running"}])
+            store = self.work_items.AtlasWorkItemStore(store_path)
+            provider = self.work_items.AtlasWorkItemOperationProvider(store)
+            operation = provider.operation_states()[0]
+            worker = self.work_items.LocalCommandOperationWorker([sys.executable, "-c", "import sys;sys.stdout.buffer.write(b'z'*300000)"],
+                jobs_dir=root / "jobs", timeout_seconds=2)
+            result = worker.run(operation, store_path)
+            provider.record_result(operation, result)
+            item = self.read_items(store_path)[0]
+            self.assertTrue(Path(result.evidence["output_path"]).exists())
+            output = Path(result.evidence["output_path"]).read_bytes()
+        self.assertEqual(len(output), 300000)
+        self.assertTrue(result.evidence["invocation_completed"])
+        self.assertTrue(result.evidence["termination_proved"])
+        self.assertEqual(item["process_uncertainty"]["status"], "resolved")
+
+    def test_postlaunch_store_lock_does_not_extend_child_deadline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_path = root / "work-items.json"
+            self.write_store(store_path, [{"id": "WI-LOCK", "status": "running", "state": "running"}])
+            operation = self.work_items.AtlasWorkItemOperationProvider(self.work_items.AtlasWorkItemStore(store_path)).operation_states()[0]
+            worker = self.work_items.LocalCommandOperationWorker([sys.executable, "-c", "import time;time.sleep(30)"],
+                jobs_dir=root / "jobs", timeout_seconds=0.05, termination_grace_seconds=0)
+            lock = store_path.with_suffix(store_path.suffix + ".lock")
+            real_popen = self.work_items.subprocess.Popen
+            def launch_then_lock(*args, **kwargs):
+                proc = real_popen(*args, **kwargs)
+                lock.write_text(json.dumps({"pid": __import__("os").getpid(), "created_at": "now"}), encoding="utf-8")
+                return proc
+            start = __import__("time").monotonic()
+            try:
+                with mock.patch.object(self.work_items.subprocess, "Popen", side_effect=launch_then_lock):
+                    result = worker.run(operation, store_path)
+            finally:
+                lock.unlink(missing_ok=True)
+            elapsed = __import__("time").monotonic() - start
+        self.assertLess(elapsed, 1.0)
+        self.assertTrue(result.evidence["timed_out"])
+        self.assertTrue(result.evidence["process_shutdown"]["leader_reaped"])
+
+    def test_lost_waitid_custody_never_signals_numeric_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_path = root / "work-items.json"
+            self.write_store(store_path, [{"id": "WI-CUSTODY", "status": "running", "state": "running"}])
+            operation = self.work_items.AtlasWorkItemOperationProvider(self.work_items.AtlasWorkItemStore(store_path)).operation_states()[0]
+            worker = self.work_items.LocalCommandOperationWorker([sys.executable, "-c", "pass"], jobs_dir=root / "jobs")
+            real_popen = self.work_items.subprocess.Popen
+            held = []
+            def launch(*args, **kwargs):
+                proc = real_popen(*args, **kwargs)
+                held.append(proc)
+                return proc
+            try:
+                with mock.patch.object(self.work_items.subprocess, "Popen", side_effect=launch), \
+                        mock.patch.object(self.work_items.os, "waitid", side_effect=ChildProcessError), \
+                        mock.patch.object(self.work_items.os, "killpg") as killpg:
+                    result = worker.run(operation, store_path)
+                    self.assertFalse(any(call.args[1] in (__import__("signal").SIGTERM, __import__("signal").SIGKILL)
+                        for call in killpg.call_args_list))
+            finally:
+                if held:
+                    held[0].wait(timeout=2)
+        self.assertEqual(result.status, "blocked")
+        self.assertFalse(result.evidence["termination_proved"])
+        self.assertEqual(result.evidence["process_shutdown"]["group_status"], "custody_lost")
+
+    def test_post_reap_exception_does_not_signal_reused_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_path = root / "work-items.json"
+            self.write_store(store_path, [{"id": "WI-POST-REAP", "status": "running", "state": "running"}])
+            operation = self.work_items.AtlasWorkItemOperationProvider(self.work_items.AtlasWorkItemStore(store_path)).operation_states()[0]
+            worker = self.work_items.LocalCommandOperationWorker([sys.executable, "-c", "print('done',flush=True)"],
+                jobs_dir=root / "jobs", timeout_seconds=2)
+            real_stop = worker._stop_process_group
+            real_killpg = self.work_items.os.killpg
+            signals = []
+            def stop_then_raise(proc, **kwargs):
+                real_stop(proc, **kwargs)
+                raise RuntimeError("synthetic after reap")
+            def track_killpg(pgid, sig):
+                if sig in (__import__("signal").SIGTERM, __import__("signal").SIGKILL):
+                    signals.append((pgid, sig))
+                return real_killpg(pgid, sig)
+            with mock.patch.object(worker, "_stop_process_group", side_effect=stop_then_raise), \
+                    mock.patch.object(self.work_items.os, "killpg", side_effect=track_killpg):
+                result = worker.run(operation, store_path)
+        self.assertEqual(result.status, "blocked")
+        self.assertEqual(signals, [])
+        self.assertTrue(result.evidence["process_shutdown"]["leader_reaped"])
+        self.assertFalse(result.evidence["process_shutdown"]["kill_sent"])
+
+    def test_postlaunch_keyboard_interrupt_is_bounded_and_keeps_uncertainty(self) -> None:
+        class InterruptOnPoll:
+            def __init__(self):
+                self.calls = 0
+            def is_set(self):
+                self.calls += 1
+                if self.calls <= 2:
+                    return False
+                __import__("time").sleep(0.15)
+                raise KeyboardInterrupt("synthetic interrupt")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_path = root / "work-items.json"
+            self.write_store(store_path, [{"id": "WI-INTERRUPT", "status": "running", "state": "running"}])
+            operation = self.work_items.AtlasWorkItemOperationProvider(self.work_items.AtlasWorkItemStore(store_path)).operation_states()[0]
+            worker = self.work_items.LocalCommandOperationWorker([sys.executable, "-c", "import time;print('interrupt-output',flush=True);time.sleep(30)"],
+                jobs_dir=root / "jobs", timeout_seconds=5, termination_grace_seconds=0.1)
+            result = worker.run(operation, store_path, cancel_event=InterruptOnPoll())
+            persisted = self.read_items(store_path)[0]
+            output = Path(result.evidence["output_path"]).read_bytes()
+        self.assertEqual(result.status, "blocked")
+        self.assertIn("KeyboardInterrupt", result.evidence["supervisor_error"])
+        self.assertIn(b"interrupt-output", output)
+        self.assertTrue(result.evidence["process_shutdown"]["leader_reaped"])
+        self.assertEqual(persisted["process_uncertainty"]["status"], "unresolved")
+
+    def test_batch_stops_after_ambiguous_first_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_path = root / "work-items.json"
+            self.write_store(store_path, [{"id": "WI-A", "status": "ready"}, {"id": "WI-B", "status": "ready"}])
+            store = self.work_items.AtlasWorkItemStore(store_path)
+            provider = self.work_items.AtlasWorkItemOperationProvider(store)
+            worker = self.work_items.LocalCommandOperationWorker([sys.executable, "-c", "pass"], jobs_dir=root / "jobs")
+            with mock.patch.object(self.work_items.subprocess, "Popen", side_effect=RuntimeError("ambiguous")):
+                processed = self.work_items.run_worker_daemon_once(provider, worker, limit=2)
+            items = {item["id"]: item for item in self.read_items(store_path)}
+        self.assertEqual(processed, 1)
+        self.assertEqual(items["WI-A"]["status"], "blocked")
+        self.assertEqual(items["WI-A"]["process_uncertainty"]["status"], "unresolved")
+        self.assertEqual(items["WI-B"]["status"], "ready")
+
+    def test_ambiguous_popen_exception_leaves_durable_invocation_uncertainty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_path = root / "work-items.json"
+            self.write_store(store_path, [{"id": "WI-LAUNCH", "status": "running", "state": "running"}])
+            store = self.work_items.AtlasWorkItemStore(store_path)
+            provider = self.work_items.AtlasWorkItemOperationProvider(store)
+            operation = provider.operation_states()[0]
+            worker = self.work_items.LocalCommandOperationWorker([sys.executable, "-c", "pass"], jobs_dir=root / "jobs")
+            with mock.patch.object(self.work_items.subprocess, "Popen", side_effect=RuntimeError("ambiguous launch")):
+                result = worker.run(operation, store_path)
+            provider.record_result(operation, result)
+            item = self.read_items(store_path)[0]
+        self.assertEqual(result.status, "blocked")
+        self.assertEqual(item["status"], "blocked")
+        self.assertEqual(item["result"]["status"], "blocked")
+        self.assertEqual(item["process_uncertainty"]["status"], "unresolved")
+        self.assertEqual(item["process_uncertainty"]["invocation_id"], result.evidence["process_invocation_id"])
+
+    def test_unresolved_launch_blocks_restart_requeue_result_normalization_and_rework(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_path = root / "work-items.json"
+            old = "2026-01-01T00:00:00Z"
+            self.write_store(store_path, [{"id": "WI-UNKNOWN", "status": "running", "state": "running",
+                "lifecycle": {"state": "running", "claimed_at": old}, "claim": {"claimed_at": old},
+                "process_uncertainty": {"status": "unresolved", "invocation_id": "inv-1", "pid": 1234}},
+                {"id": "WI-OVERLAP", "status": "ready"}])
+            store = self.work_items.AtlasWorkItemStore(store_path)
+            provider = self.work_items.AtlasWorkItemOperationProvider(store)
+            operation = provider.operation_states()[0]
+            self.assertFalse(operation.ready)
+            self.assertTrue(any("unresolved worker process uncertainty" in b for b in operation.blockers))
+            fresh_inspect = subprocess.run([sys.executable, str(ROOT / "atlas-agent-work-item-inspect"), str(store_path), "--json"],
+                capture_output=True, text=True, check=True)
+            fresh_item = json.loads(fresh_inspect.stdout)["items"][0]
+            self.assertEqual(fresh_item["status"], "active")
+            self.assertTrue(any("unresolved worker process uncertainty" in b for b in fresh_item["blockers"]))
+            overlap = next(state for state in provider.operation_states() if state.source_id == "WI-OVERLAP")
+            self.assertFalse(overlap.ready)
+            self.assertTrue(any("active scope conflict: WI-UNKNOWN" == b for b in overlap.blockers))
+            # Public stale recovery must refuse the still-running record before result normalization.
+            preview = provider.requeue_stale_claims(stale_seconds=1, now=datetime(2026, 1, 2, tzinfo=timezone.utc), apply=False)
+            applied = provider.requeue_stale_claims(stale_seconds=1, now=datetime(2026, 1, 2, tzinfo=timezone.utc), apply=True)
+            stale_cli = subprocess.run([sys.executable, str(ROOT / "atlas-agent-work-item-requeue-stale"), str(store_path),
+                "--stale-seconds", "1", "--apply", "--json"], capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(stale_cli.stdout)["records"], [])
+            still_running = self.read_items(store_path)[0]
+            self.assertEqual(preview, [])
+            self.assertEqual(applied, [])
+            self.assertEqual(still_running["status"], "running")
+            result = self.work_items.OperationResult(status="ready", returncode=0, summary="bad normalization")
+            provider.record_result(operation, result)
+            item = self.read_items(store_path)[0]
+            # These variants must not resolve uncertainty, including mismatched identity or absent shutdown proof.
+            for evidence in [
+                {"process_invocation_id": "inv-1", "invocation_completed": True},
+                {"process_invocation_id": "other", "invocation_completed": True, "termination_proved": True},
+                {"process_invocation_id": "inv-1", "invocation_completed": True, "termination_proved": False},
+            ]:
+                path_variant = root / "variant.json"
+                self.write_store(path_variant, [{"id": "WI-V", "status": "blocked", "process_uncertainty":
+                    {"status": "unresolved", "invocation_id": "inv-1"}}])
+                variant_provider = self.work_items.AtlasWorkItemOperationProvider(self.work_items.AtlasWorkItemStore(path_variant))
+                variant_op = variant_provider.operation_states()[0]
+                variant_provider.record_result(variant_op, self.work_items.OperationResult(status="ready", returncode=0,
+                    summary="forged", evidence=evidence))
+                variant = self.read_items(path_variant)[0]
+                self.assertEqual(variant["status"], "blocked")
+                self.assertEqual(variant["process_uncertainty"]["status"], "unresolved")
+            with self.assertRaisesRegex(ValueError, "unresolved process uncertainty"):
+                provider.requeue_for_rework("WI-UNKNOWN", reason="retry", evidence=["reviewed"])
+            final = self.read_items(store_path)[0]
+        self.assertEqual(item["status"], "blocked")
+        self.assertEqual(item["result"]["status"], "blocked")
+        self.assertEqual(final["status"], "blocked")
+        self.assertEqual(final["process_uncertainty"]["status"], "unresolved")
+        self.assertEqual(preview, [])
+        self.assertEqual(applied, [])
 
     def test_requeue_stale_cli_defaults_to_preview(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

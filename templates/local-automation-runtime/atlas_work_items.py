@@ -9,9 +9,11 @@ import hashlib
 import os
 import pathlib
 import re
+import signal
 import socket
 import subprocess
 import time
+import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -619,6 +621,9 @@ class AtlasWorkItemOperationProvider:
         execution_repo, _, _ = scheduler_fields(item)
         if is_azure_operation(item_id(item), {**item, **metadata}, execution_repo):
             return ["Azure records require the Azure worker and its authority gates"]
+        uncertainty = item.get("process_uncertainty")
+        if isinstance(uncertainty, dict) and uncertainty.get("status") == "unresolved":
+            return ["unresolved worker process uncertainty: " + str(uncertainty.get("invocation_id") or "identity unavailable")]
         state = item_state(item)
         if state in ACTIVE_STATES:
             return ["already claimed"]
@@ -674,7 +679,9 @@ class AtlasWorkItemOperationProvider:
                 blockers.append(f"open dependency: {dependency}")
         source_id = item_id(item)
         for active_id, active_item in by_id.items():
-            if active_id == source_id or item_state(active_item) not in ACTIVE_STATES:
+            uncertainty = active_item.get("process_uncertainty")
+            unresolved_process = isinstance(uncertainty, dict) and uncertainty.get("status") == "unresolved"
+            if active_id == source_id or (item_state(active_item) not in ACTIVE_STATES and not unresolved_process):
                 continue
             if active_scope_conflict(item, active_item):
                 blockers.append(f"active scope conflict: {active_id}")
@@ -730,6 +737,9 @@ class AtlasWorkItemOperationProvider:
                     continue
                 lifecycle = item.get("lifecycle") if isinstance(item.get("lifecycle"), dict) else {}
                 claim = item.get("claim") if isinstance(item.get("claim"), dict) else {}
+                uncertainty = item.get("process_uncertainty")
+                if isinstance(uncertainty, dict) and uncertainty.get("status") == "unresolved":
+                    continue
                 claimed_at = lifecycle.get("claimed_at") or claim.get("claimed_at")
                 age = age_seconds(claimed_at, now=current)
                 if age is None or age < stale_seconds:
@@ -767,22 +777,38 @@ class AtlasWorkItemOperationProvider:
         status = result.status if result.status in {"done", "failed", "ready", "queued", "blocked"} else "failed"
 
         def apply_result(item: dict[str, Any]) -> dict[str, Any]:
-            item["status"] = status
-            item["state"] = status
+            uncertainty = item.get("process_uncertainty")
+            result_to_store = result.to_dict()
+            completed_invocation = (
+                isinstance(uncertainty, dict) and uncertainty.get("status") == "unresolved"
+                and result_to_store.get("evidence", {}).get("process_invocation_id") == uncertainty.get("invocation_id")
+                and result_to_store.get("evidence", {}).get("invocation_completed") is True
+                and result_to_store.get("evidence", {}).get("termination_proved") is True
+            )
+            unresolved = isinstance(uncertainty, dict) and uncertainty.get("status") == "unresolved" and not completed_invocation
+            effective_status = "blocked" if unresolved else status
+            if unresolved:
+                result_to_store["status"] = "blocked"
+                result_to_store["summary"] = "Worker result cannot clear unresolved process uncertainty"
+                result_to_store["evidence"] = {**result_to_store.get("evidence", {}), "process_uncertainty": uncertainty}
+            item["status"] = effective_status
+            item["state"] = effective_status
             lifecycle = item.setdefault("lifecycle", {})
             if isinstance(lifecycle, dict):
-                lifecycle["state"] = status
+                lifecycle["state"] = effective_status
                 lifecycle["last_result_at"] = now_rfc3339()
-                if status in TERMINAL_STATES:
+                if effective_status in TERMINAL_STATES:
                     lifecycle["completed_at"] = lifecycle["last_result_at"]
-                elif status in READY_STATES:
+                elif effective_status in READY_STATES:
                     lifecycle["requeued_at"] = lifecycle["last_result_at"]
                     lifecycle["requeue_reason"] = "workflow incomplete"
-            if status in READY_STATES:
+            if effective_status in READY_STATES:
                 previous_claim = item.pop("claim", None)
                 if previous_claim:
                     item.setdefault("previous_claims", []).append(previous_claim)
-            item["result"] = result.to_dict()
+            item["result"] = result_to_store
+            if completed_invocation:
+                item["process_uncertainty"] = {**uncertainty, "status": "resolved", "resolved_at": now_rfc3339()}
             workflow_record = workflow_run_record(result)
             if workflow_record:
                 workflow_record["operation_id"] = operation.operation_id
@@ -800,7 +826,7 @@ class AtlasWorkItemOperationProvider:
                     ]
                     runs.append(workflow_record)
             item.setdefault("evidence", []).append(
-                event("result", status=status, operation_id=operation.operation_id, evidence=result.to_dict())
+                event("result", status=effective_status, operation_id=operation.operation_id, evidence=result_to_store)
             )
             return item
 
@@ -814,6 +840,9 @@ class AtlasWorkItemOperationProvider:
             raise ValueError("rework requires a nonempty reason and evidence list")
 
         def rework(item: dict[str, Any]) -> dict[str, Any]:
+            uncertainty = item.get("process_uncertainty")
+            if isinstance(uncertainty, dict) and uncertainty.get("status") == "unresolved":
+                raise ValueError("unresolved process uncertainty cannot be explicitly reworked")
             if item_state(item) != "blocked":
                 raise ValueError("only blocked items can be reworked")
             lifecycle = item.setdefault("lifecycle", {})
@@ -849,12 +878,133 @@ class LocalCommandOperationWorker:
         templates_dir: str | pathlib.Path | None = None,
         agent_registry_path: str | pathlib.Path | None = None,
         agent_root: str | pathlib.Path | None = None,
+        timeout_seconds: float = 900,
+        termination_grace_seconds: float = 1.0,
+        cancellation_poll_seconds: float = 0.1,
     ):
+        if not isinstance(timeout_seconds, (int, float)) or not __import__("math").isfinite(timeout_seconds) or timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be finite and positive")
+        if not isinstance(termination_grace_seconds, (int, float)) or not __import__("math").isfinite(termination_grace_seconds) or termination_grace_seconds < 0:
+            raise ValueError("termination_grace_seconds must be finite and nonnegative")
+        if not isinstance(cancellation_poll_seconds, (int, float)) or not __import__("math").isfinite(cancellation_poll_seconds) or cancellation_poll_seconds <= 0:
+            raise ValueError("cancellation_poll_seconds must be finite and positive")
         self.command = command
         self.jobs_dir = pathlib.Path(jobs_dir)
         self.templates_dir = pathlib.Path(templates_dir) if templates_dir else None
         self.agent_registry_path = pathlib.Path(agent_registry_path) if agent_registry_path else None
         self.agent_root = pathlib.Path(agent_root) if agent_root else None
+        self.timeout_seconds = float(timeout_seconds)
+        self.termination_grace_seconds = float(termination_grace_seconds)
+        self.cancellation_poll_seconds = float(cancellation_poll_seconds)
+
+    @staticmethod
+    def _process_group_exists(pgid: int) -> bool:
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    @staticmethod
+    def _process_group_has_descendants(pgid: int) -> bool | None:
+        proc_root = pathlib.Path("/proc")
+        if not proc_root.is_dir():
+            return None
+        unknown = False
+        try:
+            for stat_path in proc_root.glob("[0-9]*/stat"):
+                try:
+                    raw = stat_path.read_text(encoding="ascii")
+                    fields = raw[raw.rfind(")") + 2:].split()
+                    if len(fields) > 2 and int(fields[2]) == pgid and int(stat_path.parent.name) != pgid:
+                        return True
+                except PermissionError:
+                    unknown = True
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                except (OSError, ValueError):
+                    unknown = True
+        except OSError:
+            return None
+        return None if unknown else False
+
+    @staticmethod
+    def _holds_unreaped_child(proc: subprocess.Popen[bytes]) -> bool:
+        """Require a current waitable-child witness before signaling its group."""
+        try:
+            observed = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            return observed is None or getattr(observed, "si_pid", proc.pid) == proc.pid
+        except BaseException:
+            return False
+
+    def _stop_process_group(self, proc: subprocess.Popen[bytes], *, leader_exited: bool = False) -> bool:
+        """Stop only the process group created and held by this invocation."""
+        pgid = proc.pid
+        if not self._holds_unreaped_child(proc):
+            self._last_shutdown = {"term_sent": False, "kill_sent": False, "leader_reaped": False,
+                "group_status": "custody_lost"}
+            return False
+        has_descendants = self._process_group_has_descendants(pgid)
+        term_sent = False
+        kill_sent = False
+        if leader_exited and has_descendants is False:
+            # A live group leader is itself sufficient to anchor the group ID.
+            try:
+                proc.wait(timeout=max(0.1, self.termination_grace_seconds))
+                self._last_shutdown = {"term_sent": False, "kill_sent": False, "leader_reaped": True,
+                    "group_status": "no_descendants_observed"}
+                return True
+            except subprocess.TimeoutExpired:
+                pass
+        if self._process_group_exists(pgid):
+            if not self._holds_unreaped_child(proc):
+                self._last_shutdown = {"term_sent": False, "kill_sent": False, "leader_reaped": False,
+                    "group_status": "custody_lost"}
+                return False
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+                term_sent = True
+            except ProcessLookupError:
+                pass
+            deadline = time.monotonic() + self.termination_grace_seconds
+            while time.monotonic() < deadline and self._process_group_exists(pgid):
+                time.sleep(min(self.cancellation_poll_seconds, max(0, deadline - time.monotonic())))
+            if self._process_group_exists(pgid):
+                if not self._holds_unreaped_child(proc):
+                    self._last_shutdown = {"term_sent": term_sent, "kill_sent": False, "leader_reaped": False,
+                        "group_status": "custody_lost"}
+                    return False
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                    kill_sent = True
+                except ProcessLookupError:
+                    pass
+        try:
+            proc.wait(timeout=max(0.1, self.termination_grace_seconds))
+        except subprocess.TimeoutExpired:
+            if not self._holds_unreaped_child(proc):
+                self._last_shutdown = {"term_sent": term_sent, "kill_sent": False, "leader_reaped": False,
+                    "group_status": "custody_lost"}
+                return False
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                self._last_shutdown = {"term_sent": term_sent, "kill_sent": kill_sent, "leader_reaped": False,
+                    "group_status": "leader_wait_timeout"}
+                return False
+        deadline = time.monotonic() + max(0.1, self.termination_grace_seconds)
+        while time.monotonic() < deadline and self._process_group_exists(pgid):
+            time.sleep(min(self.cancellation_poll_seconds, max(0, deadline - time.monotonic())))
+        remaining = self._process_group_exists(pgid)
+        self._last_shutdown = {"term_sent": term_sent, "kill_sent": kill_sent, "leader_reaped": proc.returncode is not None,
+            "group_status": "present" if remaining else "absent"}
+        return not remaining
 
     def load_agent_registry(self) -> Any:
         if self.agent_registry_path is None or not self.agent_registry_path.exists():
@@ -863,7 +1013,9 @@ class LocalCommandOperationWorker:
 
         return atlas_workflows.load_agent_registry(self.agent_registry_path)
 
-    def run(self, operation: OperationState, store_path: pathlib.Path) -> OperationResult:
+    def run(self, operation: OperationState, store_path: pathlib.Path, *, cancel_event: Any = None) -> OperationResult:
+        self._last_shutdown = {"term_sent": False, "kill_sent": False, "leader_reaped": False,
+            "group_status": "not_started"}
         if is_azure_operation(operation.source_id, operation.metadata, operation.execution_repo):
             return OperationResult(
                 status="failed", returncode=2,
@@ -878,7 +1030,7 @@ class LocalCommandOperationWorker:
             if not valid_runner:
                 return OperationResult(status="blocked", returncode=2,
                     summary="Contracted local work requires canonical runner arguments; packet or raw command bypass is forbidden")
-        job_id = now_rfc3339().replace(":", "").replace(".", "")
+        job_id = uuid.uuid4().hex
         job_dir = self.jobs_dir / f"atlas-work-item-{safe_id(operation.source_id)}-{job_id}"
         job_dir.mkdir(parents=True, exist_ok=True)
         operation_path = job_dir / "operation.json"
@@ -902,6 +1054,10 @@ class LocalCommandOperationWorker:
                 },
             )
 
+        if cancel_event is not None and cancel_event.is_set():
+            return OperationResult(status="blocked", returncode=125,
+                summary="Local work cancelled before process start", evidence={"job_dir": str(job_dir), "operation_path": str(operation_path), "cancelled_before_start": True, **workflow_evidence})
+
         env = os.environ.copy()
         env.update(
             {
@@ -922,26 +1078,127 @@ class LocalCommandOperationWorker:
         if workflow_evidence.get("team_template"):
             env["ATLAS_TEAM_TEMPLATE"] = str(workflow_evidence["team_template"])
         start = time.monotonic()
+        invocation = {
+            "status": "unresolved", "invocation_id": job_id,
+            "command_sha256": hashlib.sha256(json.dumps(self.command).encode("utf-8")).hexdigest(),
+            "started_at": now_rfc3339(), "job_dir": str(job_dir),
+        }
+        store = AtlasWorkItemStore(store_path)
+        def mark_uncertain(item: dict[str, Any]) -> dict[str, Any]:
+            existing = item.get("process_uncertainty")
+            if isinstance(existing, dict) and existing.get("status") == "unresolved":
+                raise RuntimeError("another worker invocation remains unresolved")
+            item["process_uncertainty"] = dict(invocation)
+            return item
         try:
-            proc = subprocess.run(
-                self.command,
-                cwd=str(job_dir),
-                env=env,
-                text=True,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                check=False,
-            )
-        except OSError:
+            if store.update_item(operation.source_id, mark_uncertain) is None:
+                return OperationResult(status="blocked", returncode=2, summary="Work item disappeared before process start; no child started")
+        except Exception as exc:
+            return OperationResult(status="blocked", returncode=2, summary="Could not durably record invocation uncertainty; no child started", evidence={"error": str(exc)})
+        if cancel_event is not None and cancel_event.is_set():
+            store.update_item(operation.source_id, lambda item: item["process_uncertainty"].update(status="resolved", resolved_at=now_rfc3339(), cancelled_before_start=True) or item)
+            return OperationResult(status="blocked", returncode=125,
+                summary="Local work cancelled before process start", evidence={"job_dir": str(job_dir), "operation_path": str(operation_path), "cancelled_before_start": True, **workflow_evidence})
+        try:
+            output_path = job_dir / "worker-output.txt"
+            with output_path.open("wb") as output_handle:
+                proc = subprocess.Popen(
+                    self.command,
+                    cwd=str(job_dir),
+                    env=env,
+                    start_new_session=True,
+                    stdout=output_handle,
+                    stderr=subprocess.STDOUT,
+                )
+        except BaseException as exc:
             return OperationResult(
-                status="failed", returncode=127,
-                summary="Local work-item command could not be started; acceptance is missing.",
-                evidence={"job_dir": str(job_dir), "operation_path": str(operation_path)},
+                status="blocked", returncode=127,
+                summary="Process launch outcome is uncertain; item remains blocked pending operator inspection.",
+                evidence={"job_dir": str(job_dir), "operation_path": str(operation_path),
+                    "output_path": str(job_dir / "worker-output.txt"), "process_invocation_id": job_id,
+                    "launch_error": repr(exc)},
             )
+        invocation.update(pid=proc.pid, pgid=proc.pid)
+        deadline = start + self.timeout_seconds
+        cancelled = False
+        timed_out = False
+        output = b""
+        child_exited = False
+        termination_proved = False
+        poll_error: BaseException | None = None
+        custody_lost = False
+        try:
+            while not child_exited:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+                try:
+                    child_exited = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+                except ChildProcessError:
+                    custody_lost = True
+                    self._last_shutdown = {"term_sent": False, "kill_sent": False, "leader_reaped": False,
+                        "group_status": "custody_lost"}
+                    break
+                if child_exited:
+                    break
+                time.sleep(min(self.cancellation_poll_seconds, max(0, deadline - time.monotonic())))
+            # Keep the direct child unreaped while cleaning its group, so the group ID
+            # remains tied to this invocation and cannot be reused for an unrelated PID.
+            if not custody_lost:
+                termination_proved = self._stop_process_group(proc, leader_exited=child_exited)
+        except ChildProcessError as exc:
+            custody_lost = True
+            self._last_shutdown = {**dict(getattr(self, "_last_shutdown", {})),
+                "group_status": "custody_lost", "cleanup_error": repr(exc)}
+        except BaseException as exc:
+            poll_error = exc
+            emergency_kill_sent = False
+            if self._holds_unreaped_child(proc):
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    emergency_kill_sent = True
+                except BaseException:
+                    pass
+            else:
+                custody_lost = True
+                prior_shutdown = dict(getattr(self, "_last_shutdown", {}))
+            try:
+                if not custody_lost:
+                    proc.wait(timeout=1.0)
+                    termination_proved = not self._process_group_exists(proc.pid)
+            except BaseException:
+                termination_proved = False
+            if custody_lost:
+                self._last_shutdown = {**prior_shutdown, "group_status": "custody_lost"}
+            else:
+                self._last_shutdown = {"term_sent": False, "kill_sent": emergency_kill_sent,
+                    "leader_reaped": proc.returncode is not None,
+                    "group_status": "absent" if termination_proved else "unknown"}
+        output = output_path.read_bytes()
         duration_ms = int((time.monotonic() - start) * 1000)
-        output_path = job_dir / "worker-output.txt"
-        output_path.write_text(proc.stdout or "", encoding="utf-8")
+        decoded_output = output.decode("utf-8", errors="replace")
         workflow_evidence = self.apply_workflow_role_results(workflow_evidence, role_results_path)
+        if custody_lost:
+            return OperationResult(status="blocked", returncode=124,
+                summary="Worker child custody was lost; no further process-group signal is allowed.",
+                evidence={"job_dir": str(job_dir), "operation_path": str(operation_path), "output_path": str(output_path),
+                    "duration_ms": duration_ms, "process_invocation_id": job_id, "process_pid": proc.pid,
+                    "process_pgid": proc.pid, "termination_proved": False,
+                    "invocation_completed": False, "process_shutdown": getattr(self, "_last_shutdown", {
+                    "term_sent": False, "kill_sent": False, "leader_reaped": False, "group_status": "custody_lost"}),
+                    **workflow_evidence})
+        if cancelled or timed_out or not termination_proved or poll_error is not None:
+            reason = "cancelled" if cancelled else "timed out" if timed_out else "supervisor interrupted" if poll_error else "process group shutdown could not be proved"
+            return OperationResult(status="blocked", returncode=proc.returncode if proc.returncode is not None else 124,
+                summary=f"Local worker {reason}; process uncertainty remains unresolved.",
+                evidence={"job_dir": str(job_dir), "operation_path": str(operation_path), "output_path": str(output_path),
+                    "duration_ms": duration_ms, "process_invocation_id": job_id, "termination_proved": termination_proved,
+                    "process_pid": proc.pid, "process_pgid": proc.pid,
+                    "cancelled": cancelled, "timed_out": timed_out, "supervisor_error": repr(poll_error) if poll_error else "",
+                    "invocation_completed": False, "process_shutdown": getattr(self, "_last_shutdown", {}), **workflow_evidence})
         status = "done" if proc.returncode == 0 else "failed"
         acceptance_missing = workflow_evidence.get("team_run_status") != "complete"
         if acceptance_missing:
@@ -971,13 +1228,19 @@ class LocalCommandOperationWorker:
             summary=(
                 "Worker exited without complete acceptance evidence"
                 if acceptance_missing else
-                ((proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else "worker exited")
+                (decoded_output.strip().splitlines()[-1] if decoded_output.strip() else "worker exited")
             ),
             evidence={
                 "job_dir": str(job_dir),
                 "operation_path": str(operation_path),
                 "output_path": str(output_path),
                 "duration_ms": duration_ms,
+                "process_invocation_id": job_id,
+                "process_pid": proc.pid,
+                "process_pgid": proc.pid,
+                "termination_proved": True,
+                "invocation_completed": True,
+                "process_shutdown": getattr(self, "_last_shutdown", {}),
                 **workflow_evidence,
             },
         )
@@ -1236,6 +1499,10 @@ def run_worker_daemon_once(
         result = worker.run(claimed, provider.store.path)
         provider.record_result(claimed, result)
         processed += 1
+        item = next((item for item in provider.store.load().get("work_items", []) if item_id(item) == claimed.source_id), None)
+        uncertainty = item.get("process_uncertainty") if isinstance(item, dict) else None
+        if isinstance(uncertainty, dict) and uncertainty.get("status") == "unresolved":
+            break
         if processed >= limit:
             break
     return processed
