@@ -526,9 +526,11 @@ class _StoreLock:
         self.path.unlink(missing_ok=True)
 
     def _remove_stale_lock(self) -> None:
-        if not self.path.exists():
+        try:
+            lock_stat = self.path.stat()
+        except FileNotFoundError:
             return
-        age = time.time() - self.path.stat().st_mtime
+        age = time.time() - lock_stat.st_mtime
         if age > 300:
             self.path.unlink(missing_ok=True)
             return

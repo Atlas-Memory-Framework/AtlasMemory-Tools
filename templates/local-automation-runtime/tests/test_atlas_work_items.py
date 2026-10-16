@@ -5,6 +5,7 @@ import importlib.util
 import contextlib
 import io
 import json
+import multiprocessing
 import shutil
 import subprocess
 import sys
@@ -19,6 +20,20 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+
+def _compete_for_projected_item(store_path: str, barrier, results, claimed_by: str) -> None:
+    try:
+        import atlas_work_items
+        provider = atlas_work_items.AtlasWorkItemOperationProvider(
+            atlas_work_items.AtlasWorkItemStore(store_path), claimed_by=claimed_by
+        )
+        operation = provider.ready_operations()[0]
+        barrier.wait(timeout=8)
+        result = provider.claim(operation)
+        results.put((claimed_by, None if result is None else result.state, None))
+    except BaseException as exc:
+        results.put((claimed_by, None, f"{type(exc).__name__}: {exc}"))
 
 
 def load_script(name: str, filename: str):
@@ -46,6 +61,124 @@ class AtlasWorkItemProviderTests(unittest.TestCase):
 
     def read_items(self, path: Path) -> list[dict]:
         return json.loads(path.read_text(encoding="utf-8"))["work_items"]
+
+    def test_store_lock_tolerates_path_disappearing_before_stale_stat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "store.lock"
+            lock = self.work_items._StoreLock(lock_path)
+            with mock.patch.object(Path, "exists", return_value=True), \
+                    mock.patch.object(Path, "stat", side_effect=FileNotFoundError):
+                lock._remove_stale_lock()
+            with lock:
+                self.assertTrue(lock_path.exists())
+
+    def test_store_lock_stale_check_still_surfaces_other_stat_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "store.lock"
+            lock_path.write_text("{}", encoding="utf-8")
+            lock = self.work_items._StoreLock(lock_path)
+            with mock.patch.object(Path, "exists", return_value=True), \
+                    mock.patch.object(Path, "stat", side_effect=PermissionError("denied")):
+                with self.assertRaises(PermissionError):
+                    lock._remove_stale_lock()
+
+    def test_store_lock_release_during_stat_returns_to_exclusive_acquisition(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "store.lock"
+            lock_path.write_text(json.dumps({"pid": 99999999}), encoding="utf-8")
+            lock = self.work_items._StoreLock(lock_path)
+            original_stat = Path.stat
+            disappeared = False
+
+            def release_then_stat(path, *args, **kwargs):
+                nonlocal disappeared
+                if path == lock_path and not disappeared:
+                    disappeared = True
+                    lock_path.unlink(missing_ok=True)
+                    raise FileNotFoundError(path)
+                return original_stat(path, *args, **kwargs)
+
+            def exists_via_stat(path, *args, **kwargs):
+                path.stat(*args, **kwargs)
+                return True
+
+            with mock.patch.object(Path, "stat", new=release_then_stat), \
+                    mock.patch.object(Path, "exists", new=exists_via_stat):
+                lock._remove_stale_lock()
+                with lock:
+                    self.assertTrue(lock_path.exists())
+                    acquired = json.loads(lock_path.read_text(encoding="utf-8"))
+                    self.assertEqual(acquired["pid"], __import__("os").getpid())
+            self.assertFalse(lock_path.exists())
+
+    def test_store_lock_preserves_fresh_live_owner_and_existing_stale_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "store.lock"
+            lock_path.write_text(json.dumps({"pid": __import__("os").getpid()}), encoding="utf-8")
+            lock = self.work_items._StoreLock(lock_path)
+            lock._remove_stale_lock()
+            self.assertTrue(lock_path.exists())
+
+            lock_path.write_text(json.dumps({"pid": 99999999}), encoding="utf-8")
+            with mock.patch.object(self.work_items.os, "kill", side_effect=ProcessLookupError):
+                lock._remove_stale_lock()
+            self.assertFalse(lock_path.exists())
+
+            lock_path.write_text(json.dumps({"pid": __import__("os").getpid()}), encoding="utf-8")
+            old = __import__("time").time() - 301
+            __import__("os").utime(lock_path, (old, old))
+            lock._remove_stale_lock()
+            self.assertFalse(lock_path.exists())
+
+    def test_independent_providers_only_one_claim_same_projected_ready_item(self) -> None:
+        if "fork" not in multiprocessing.get_all_start_methods():
+            self.skipTest("bounded fork-based provider contention requires fork")
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "work-items.json"
+            metadata = {"owner": "queue-test", "retained": ["keep", 7]}
+            unrelated = {"id": "WI-OTHER", "status": "ready", "metadata": {"keep": True}}
+            self.write_store(store_path, [
+                {"id": "WI-CLAIM", "status": "ready", "metadata": metadata,
+                 "scheduler": {"execution_repo": "local/synthetic", "write_scope": ["src"]}},
+                unrelated,
+            ])
+            context = multiprocessing.get_context("fork")
+            barrier = context.Barrier(3)
+            results = context.Queue()
+            workers = [context.Process(
+                target=_compete_for_projected_item,
+                args=(str(store_path), barrier, results, f"competitor-{index}"),
+            ) for index in range(2)]
+            try:
+                for process in workers:
+                    process.start()
+                barrier.wait(timeout=8)
+                for process in workers:
+                    process.join(timeout=8)
+                self.assertTrue(all(not process.is_alive() for process in workers), "provider process timed out")
+                records = [results.get(timeout=3) for _ in workers]
+                self.assertTrue(all(record[2] is None for record in records), records)
+                self.assertEqual(sum(record[1] == "running" for record in records), 1, records)
+                self.assertEqual(sum(record[1] is None for record in records), 1, records)
+                payload = json.loads(store_path.read_text(encoding="utf-8"))
+                self.assertEqual(payload["version"], 1)
+                items = {item["id"]: item for item in payload["work_items"]}
+                claimed = items["WI-CLAIM"]
+                self.assertEqual(claimed["status"], "running")
+                self.assertIn(claimed["claim"]["claimed_by"], {"competitor-0", "competitor-1"})
+                self.assertEqual(claimed["metadata"], metadata)
+                self.assertEqual(items["WI-OTHER"], unrelated)
+            finally:
+                for process in workers:
+                    if process.is_alive():
+                        process.terminate()
+                        process.join(timeout=2)
+                    if process.is_alive() and hasattr(process, "kill"):
+                        process.kill()
+                        process.join(timeout=2)
+                    process.close()
+                results.close()
+                results.join_thread()
 
     def test_write_scope_directories_and_globs_conflict_conservatively(self) -> None:
         overlap = self.work_items.write_scopes_overlap
