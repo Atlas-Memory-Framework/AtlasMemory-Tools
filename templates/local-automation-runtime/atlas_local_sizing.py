@@ -73,19 +73,23 @@ _SUPERVISOR_ROLES = tuple(
 )
 _SUPERVISOR_EVIDENCE = (
     MappingProxyType({
-        "artifact": "supervisor-contract-refinement/scoped-delta-review-v3.json",
-        "sha256": "42e31cc2d2d0cbc4aea1ddcca357623348c2f6f33f9cbe0402d7346b2a4257fe",
+        "artifact": "supervisor-cycle-binding-v2/scoped-amendment-review.json",
+        "sha256": "24f69c656f5947c647adf54623a5d5954db0d23c540a0dfea0273609bde76637",
     }),
     MappingProxyType({
-        "artifact": "supervisor-contract-refinement/integration-packets.json",
-        "sha256": "7f8f7db7f88cc3a75c677e3d447503a841dfcda46f144fa10889cb9c23f6ee8a",
+        "artifact": "supervisor-cycle-binding-v2/goal-amendment-review.json",
+        "sha256": "254da6221e325d64c52c2f3db247aaf1badd49e934fb81d129f2c25de630b5cf",
+    }),
+    MappingProxyType({
+        "artifact": "supervisor-cycle-binding-v2/integration-packets.json",
+        "sha256": "889d9a366fc67927c212079d63cb6bcbbc701d3475d3aad5145a648939d053b3",
     }),
     MappingProxyType({
         "artifact": "team-templates/work-item-change-lifecycle.json",
         "sha256": "bc09a362694d095028aa81498ba7a989051944a1a6505144783cfa019253912a",
     }),
 )
-_SUPERVISOR_PACKAGE_HASH = "0434971c4ba97f040faec06de295066e59626d02404234367f2e515f7d284ac4"
+_SUPERVISOR_PACKAGE_HASH = "58a1d25dc05ca1acdf42c62bb5e5aeb67add2e2a4a9c2f8cfcfc4ee032c15a66"
 _SUPERVISOR_FOUNDATION = "6312a26a149a2c1d5d929a6846db6608757a45ea"
 _SUPERVISOR_ROUTING_REVISION = "supervisor-stronger-source-v1"
 _SUPERVISOR_AMENDMENT_SHA256 = "e89402513a3eb784df37a2cef48fcc7ae62bb00ca919560134e15b3c1cad288b"
@@ -95,7 +99,7 @@ _SUPERVISOR_AMENDMENT_SHA256 = "e89402513a3eb784df37a2cef48fcc7ae62bb00ca9195601
 # effect authority or change the fixed routes.
 REVIEWED_SUPERVISOR_PACKETS_V1 = MappingProxyType({
     "DU-01-02/A3": MappingProxyType({
-        "context_sha256": "aa1b6b258b9e0b22474c5a73930837cfa9c0347ba987df03e7f39b128832174a",
+        "context_sha256": "9ede9fb812796f6d1a7e7f6e8a0978535df32dc4c8ff4c2b8305a91993887e7c",
         "package_hash": _SUPERVISOR_PACKAGE_HASH,
         "complexity_flags": ("cross_component_protocol",),
         "roles": _SUPERVISOR_ROLES,
@@ -103,7 +107,7 @@ REVIEWED_SUPERVISOR_PACKETS_V1 = MappingProxyType({
         "review_evidence": _SUPERVISOR_EVIDENCE,
     }),
     "DU-01-02/B3": MappingProxyType({
-        "context_sha256": "add63379ab81719163a2b4af69978fb75b1ec041bdfda17687a5a74b10247dde",
+        "context_sha256": "e8923d12f68b8da12ff3d50ae5fa2f7984d1f56f5bebef2459107e41d5f66f53",
         "package_hash": _SUPERVISOR_PACKAGE_HASH,
         "complexity_flags": ("cross_component_protocol", "security_or_authority"),
         "roles": _SUPERVISOR_ROLES,
@@ -111,7 +115,7 @@ REVIEWED_SUPERVISOR_PACKETS_V1 = MappingProxyType({
         "review_evidence": _SUPERVISOR_EVIDENCE,
     }),
     "DU-01-02/B4": MappingProxyType({
-        "context_sha256": "a6df18d1ff42555524c423f3a00b642ac531aab4bbd757ee085b707bc3128225",
+        "context_sha256": "9328abc5fc9391576f8355b352ee48d4e28903ae456d2791d2989866652ddab0",
         "package_hash": _SUPERVISOR_PACKAGE_HASH,
         "complexity_flags": ("security_or_authority",),
         "roles": _SUPERVISOR_ROLES,
@@ -119,7 +123,7 @@ REVIEWED_SUPERVISOR_PACKETS_V1 = MappingProxyType({
         "review_evidence": _SUPERVISOR_EVIDENCE,
     }),
     "DU-01-02/B5": MappingProxyType({
-        "context_sha256": "e5201c9d2afe7d994a11d36475adb1262448378991d7cc4fe67c2d037a985ad1",
+        "context_sha256": "be9ceaae81454785c853e1ad372d3fae2475c6a500e4c591351fca8bd2996c51",
         "package_hash": _SUPERVISOR_PACKAGE_HASH,
         "complexity_flags": ("cross_component_protocol", "security_or_authority"),
         "roles": _SUPERVISOR_ROLES,

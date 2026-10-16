@@ -48,7 +48,7 @@ def make_context(
 
 
 # Frozen canonical provider.project contexts, embedded so tests need no task artifacts.
-_REVIEWED_CONTEXTS_ZLIB_B64 = (
+_STALE_REVIEWED_CONTEXTS_ZLIB_B64 = (
     "eNrtWm1vGzcS/iuEPiUHrVeWZTu2cQfYTq6XIqgPCfLpECwoLldivUtuSa5tNe1/v2f4spJdF0gPBu6K0xdbWpIzw+HMMw9n9XVy"
     "eTQ5/zrxyrdycj55+7mYHRazObs8OmfvtZdW85Y1SisvWW/NnaqlZffG3uIfr3mPGZPpZGV4i9Xvu76VndSeGd1umF9L1ljzs9QQ"
     "x5wZrJBsgCjWGMtGVc5kBa0R0EbSoUs6ae+kY86bfsqgV8PIzZSsWGHQMa5rSBPSeq603xywT9wr12yYvJN2w5wwvawZF0L2nmMe"
@@ -88,6 +88,48 @@ _REVIEWED_CONTEXTS_ZLIB_B64 = (
     "/XRyGmgKIdPYPA/NxyBjz7afsu3jPdt+Cbb9LsPb79XRwFhWYAluCxNFEWenX7ZEqAoInXqOuVSEqI50R9Iv9mCMGRymJWqTAGvf"
     "3P5/ptC//htt6j4y"
 )
+_REVIEWED_CONTEXTS_ZLIB_B64 = (
+    "eNrtWm1v3DYS/ivEfkoPK2u93nUSG3dAnBZFDsWlaNBPh0LgUtQuY4lUScr2Ntf/fs8MKe3azeHSg4G74hYFUq9IDofz8swzlD7N"
+    "3lzMrj7Noomtnl3Nvv6xWJwXi6V4c3El3tmovZWtaIw1UYveuztTay/unb/F/2Qte8yYzWdbJ1usftf1re60jcLZdi/iTovGu1+0"
+    "hTgR3OCVFgNEicZ5MW0V3LhB6xR2I+nYSwft73QQIbp+LrCvhZL7OWmxxWAQ0taQprSP0ti4PxMfZDSh2Qt9p/1eBOV6XQuplO6j"
+    "xDyhPDbxxtnrSbwwtta9tiRdeH1n9D3LlW2LlXGAOsY22musL8fzl7WMciODLr1WjjfbQHWYJJzBGPe0TcXbz67+PosaVpFRh5KP"
+    "V8ghug6aOlv4AWfqdCljK0Mht1CicF7tdIheRkeW/YLVGIyB/61YUMUzqzD0OKEJzp/1+9lP85l+0GqglZXXvYO7yp0bNy+/dmog"
+    "z4Xyrav1Q7lcLC+L80VxfllGGW6LizL5qEhqHIRDRzJFtfGw8Q5SFa//F7MLknu+OL/EstBrVfUy7n63Kkfy1F61utjAjcZui7tl"
+    "qZyF8VQseqluYdKzj8HZcbedDLTb+pU8r5frWi3WSp5LVTerpbpcbjZrvZZ6c/lS1vVSL+VKvlbL5pVq8N9K68XFUp2v5SUpX5sA"
+    "1dWu6qAjRKboLijuMer1z4Pxuq625DqKgm8p2D+8//GHt99g/NtijH5yzCFEqxyikpa8dTbAEGMKQdyAYEfMhaGN5UdsiNwst4P0"
+    "tRhPHUR0opO3tEqHHRZJGIayBcH7UStyf5iLMfo3GpmohZZqJ3oXgtm0SJNWmq5sJXJrh6mDRTZrsdNtPSU+MoTSUpiu07XBGZHt"
+    "zgrreMZcKDpM23KczkXtTQNI8GIz1FsdKUd+DIQEaiftFjk6AUvamrLK11U6KG+W94UuL5LoCjlu45+/EsFsrYwD5l6LoCNQjGFH"
+    "P8AYyOBb6+5bXdMmfADeAKoCDe5N3PHJxn0i5VraDzltmj0iig04H+GCHjhvtoZAMS1LMJQQZ7C0nT3alsKYjvvNg/bK4My1hns7"
+    "5EaIRk3nLvP5ajfAAYHhcYQltS9DlHQAmtS07n5CwMd2hjPjvUagAHe8zI5uXYiTVdMxHymHKbqVfdDsUI99sHEr9+lY8Cf2Qtix"
+    "fEWgSPl6RkGbAr4COFkqIL8/jzPq1dK0+2IDtVq3LWunQkkyQ5kGhqAnzCiRMU8B5ayrYd+c1y+b9aJ5+WqxXki1upCXK7nAo9Vi"
+    "8Xql6ovN4uJyWb/WrxD1y9Xr9WJRL9TLl4CC+uVK12qzmv06n3XSmoawtNWyqUx9VBSxUQaVx89L1NDD0PNhTMLxA2zfnbOlXWvU"
+    "PmmQrNEOVhZUVwvMAPi4Fn4ZPBKasOfTzIxlmaMCy548oCoTItUTi2p+NbuTranHIYLzIlVGDOU/4H4NQyGGC8zdWpKFUaIBxTRF"
+    "U2wjPgso1A79YTWsnDO/MkQxGqkSSFZQodq4AXFfV4zsL4zthxiuRG1UnIs/zaecmWdQqLAakQti0DnrorNGPcWfDJVzwVj5lSj+"
+    "wuKuM0qQDtuUMQXUql3TIKoAoBKhzCBfIqtR3Hemnx8nBGAAyJ1Qk3NisEgy195B+58HmJRyEOf6iaxIJn8AgamaVm75tMoDcSsa"
+    "AQrZWEFydMq1s59goDHZKyolEEV+nJ7dotzBnPS7QL3o2IOyq0aycDxWJFMXLaKaTXpcntwQybysDU8Da+g66amGjS5qDCAJvx8H"
+    "TQVb82Poj0ioA/kuR1JG7jQKZKSscB61sJ9WNalg05/ehFsk251ujzVrzANPJCyoDjEGNeAtGIvKbvtoYKN38s4Aw9qKRNJiIASp"
+    "yvXneGvKqhycVZ1RijfvwCSh1iTA6geQqlQ14Rb45ebzdPkGdPk9gqTOHJYtPQbelxDkmxNB/u8SZFA6qj2fqy8n7vyH487vYEED"
+    "dPhlpIKoCFQaEK5gU8gkWoEg2ot68HLTIm2k4n0FIQ9RH8shS5SPzYIaBoZGj5BrliwScx71yBhwU620yfTR6wa8RchuY7aDGwKz"
+    "JlCtkSCmFQrkDMSVdo7mLvPuQDz5UEfEiFMjVZd2/4igUz696SlBEyvfWyVavWV+mhSCR20wDGET329QCyL3AcS0sz5uwxlf/5Yi"
+    "TmAAS9AfMumLQg2DZwacSmkCIaNpkUOQgTUO3hN2ZCykNoHOwBhQJnVdxipL9oROvTTU5iCt9yOAwOSMlhyyYwORQZEQALBPiLa3"
+    "mETMGjUTVZOlNpJor7G5+2FoTY5LMeD8SOFtJItAR/KyoMKso0kUQm78AFtSBc8eRhj5mDwtW/QeIAsF8I/4wOhZnB3i6z0aMkQJ"
+    "8X4szo1ZKhD3OxTXSRhiFEUq4elTn3DVYvee2PcT9n1zYt/Pw77fUkz+NeXpC84gLjFXgEzQ7R6oN/Jw+rvy8r4KO7lcX+YZrUGE"
+    "H3N1DnLYKo8ft+NVzpE8/avrqWVnFC7BDWwm3zSTmARCAkk/8ViChM9T9+fk4mRrQBhNBoUFudg5+nHi6P/LHH31eY6+uhIfEsdG"
+    "/DKMm64bwFQ5mGDk1CB+EV1fnej6ia6f6Poz0fX3ieakNKs1CC4kHnF2xjcO5ATemfVRINGsmgqmnugt2SXFv6zDNeR5oqupvni9"
+    "NcT7i8b4EEVAVaHrI/BVWaN6Rc3cjq7dQcm2Ot/vRg8mh6E3S4gh6p/uVwXdVPmEC9iiuNV7cbMu0k0z1yhW5YHvgL+fUnQCnWTJ"
+    "kkttOeHAyBrl2GAggdQt6LSN11COeCzos7PbOfUyEEO9hLMNiEmkduWwfemdQyUeDznN4lZkNHNJNgNEj+fmXmU0JZuQTdA6WcMC"
+    "VK7K0fYlUnaKQoAHId3hHJ0JHcWNkA0cfQ9kHYl7RqJ0gVeOJTMcvDFybNIHFKOHb/m6Pt+Es7GJaInO0aV8AfZsGm7zUqsWjhBx"
+    "urDPgI103WoPek0RMrTUqhAkl9YVU8/BpF6M1WpE5vy2Il0MBiv7sHNxOm/55vt3WdkTRX9K0Vcniv4sFD33g1Vm1nw5/uKYmSd+"
+    "Mv46IEem4NO7oTRD/EP8DYT3N1fiE5plupNhLCXhI4SDmam1FY+L04gJCL7r48xBSmSxnELUc/PvKZniveMHj0jR+1HpD3R1cxZd"
+    "xbrziwLw4P+A7p84/R+O068/z+nXV+ImvTA6fjPz9rt3zBRcuvj6Ika/PjH6E6M/MfpnYvTfSw+il+J8FEjcGaWZsitlEyP4nG5V"
+    "AzNXpnREUs2WrlyB5wNm8ZcmZGqOeyp2Ew02lrIcwUZsupa6c7b08h5R3wF1SgarokGqEH0S9DMcX6SnbObLe5ov+Bp26PP9OGXK"
+    "WwaR3Jiko6ZPSXq6+J4+ITH5SzlMQopQtZo+OBmLJJ81g4TimdGJNxflDQVnrrbpW550na7aIeA55pnpXUb95PuRj6ADgjg+imwY"
+    "O5ypfZrYdHlopPKHJgC0iRZP3DkRf7bx+D1OIia5C0gwLehdOJzGZ7eOX3IQNCW3ccchCHE8BJAFfxjyzf3YuB0u6Q+BNPF2Fovq"
+    "KMKt6XtuxnLsKOQpqLrVkbuMr28OYKcwTmbFYfKbDfLpiENKjBiIVjBn5+MPZ4BRhrqpdMf++O3HoRuDXeBqwrTpwp4vPFnGifE/"
+    "ZfzrE+N/Dsb/zYiNT9hN/krmmOUwSF0LKicMSulF0whN+UJiAh3Gmt8iA+fv4YXeY7w59Of/hvIDFyx4CtMwvoggpCoeYQOlaL4A"
+    "mOAGHfTp7v7/mef/+k/rjKD0"
+)
+_STALE_REVIEWED_CONTEXTS = json.loads(zlib.decompress(base64.b64decode(_STALE_REVIEWED_CONTEXTS_ZLIB_B64)))
 _REVIEWED_CONTEXTS = json.loads(zlib.decompress(base64.b64decode(_REVIEWED_CONTEXTS_ZLIB_B64)))
 _REVIEWED_IDS = {
     "A3": "DU-01-02/A3", "B3": "DU-01-02/B3",
@@ -483,6 +525,19 @@ class LocalSizingTests(unittest.TestCase):
                 self.assertEqual(admission["routing_revision"], "supervisor-stronger-source-v1")
                 self.assertEqual(admission["routing_amendment_sha256"],
                                  "e89402513a3eb784df37a2cef48fcc7ae62bb00ca919560134e15b3c1cad288b")
+                self.assertEqual(
+                    admission["review_evidence"],
+                    [
+                        {"artifact": "supervisor-cycle-binding-v2/scoped-amendment-review.json",
+                         "sha256": "24f69c656f5947c647adf54623a5d5954db0d23c540a0dfea0273609bde76637"},
+                        {"artifact": "supervisor-cycle-binding-v2/goal-amendment-review.json",
+                         "sha256": "254da6221e325d64c52c2f3db247aaf1badd49e934fb81d129f2c25de630b5cf"},
+                        {"artifact": "supervisor-cycle-binding-v2/integration-packets.json",
+                         "sha256": "889d9a366fc67927c212079d63cb6bcbbc701d3475d3aad5145a648939d053b3"},
+                        {"artifact": "team-templates/work-item-change-lifecycle.json",
+                         "sha256": "bc09a362694d095028aa81498ba7a989051944a1a6505144783cfa019253912a"},
+                    ],
+                )
                 self.assertEqual(admission["full_packet_counts"], full["observed_counts"])
                 for purpose in ("implementation", "validation"):
                     role_id = "implementation" if purpose == "implementation" else "test-runner"
@@ -505,6 +560,13 @@ class LocalSizingTests(unittest.TestCase):
                     task = {**role, "work_item_context": context}
                     assignment = sizing.assignment_for_task(task)
                     self.assertEqual(assignment, full["assignments"][role["role_id"]])
+
+    def test_old_reviewed_contexts_are_refused_after_binding_refresh(self) -> None:
+        for unit, context in _STALE_REVIEWED_CONTEXTS.items():
+            with self.subTest(unit=unit):
+                result = sizing.qualify(context)
+                self.assertEqual(result["status"], "blocked")
+                self.assertEqual(result["assignments"], {})
 
     def test_reviewed_packet_known_ids_never_fall_back_when_contract_is_missing(self) -> None:
         for unit, context in _REVIEWED_CONTEXTS.items():
