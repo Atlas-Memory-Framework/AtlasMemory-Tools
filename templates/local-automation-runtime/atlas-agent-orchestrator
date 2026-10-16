@@ -1061,9 +1061,6 @@ def _run_bounded_cycle(inputs: dict, *, provider, worker_factory, monotonic,
                 stop("receipt_unknown", uncertain=True)
 
             while True:
-                for key in identities:
-                    identities[key] = None
-                effects = {key: {"attempted": False, "ack": "not_attempted"} for key in effects}
                 decision = reserve("step")
                 if not decision["allowed"]:
                     if state["cancelled"]:
@@ -1073,6 +1070,9 @@ def _run_bounded_cycle(inputs: dict, *, provider, worker_factory, monotonic,
                 problem = drift(frame, error)
                 if problem:
                     stop(*problem)
+                for key in identities:
+                    identities[key] = None
+                effects = {key: {"attempted": False, "ack": "not_attempted"} for key in effects}
                 emit("step_started")
                 if not check():
                     stop(*stop_observation())

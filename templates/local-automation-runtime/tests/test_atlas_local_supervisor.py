@@ -746,6 +746,13 @@ class CycleAdapterHarness:
             h = self.h
             assert not self.poisoned
             assert set(patch) == self.PATCH
+            if patch["event"] == "terminal" and h.events and h.events[-1]["event"] in {"claim_settled", "claim_not_acquired"}:
+                previous = h.events[-1]
+                for key in ("operation_id", "source_id", "claim_key", "invocation_id", "result_sha256", "stored_result_sha256", "effects"):
+                    assert patch[key] == previous[key], "terminal erased a settled observation: " + key
+                assert 0 <= patch["counters"]["steps"] - previous["counters"]["steps"] <= 1
+                assert all(patch["counters"][key] == previous["counters"][key]
+                    for key in ("claims_reserved", "roles_reserved", "observed_completed_roles"))
             h.hit("journal:" + patch["event"])
             fail = h.fail_event == patch["event"]
             if fail and not h.fail_after_event:
@@ -917,6 +924,70 @@ class CycleAdapterTests(unittest.TestCase):
         self.assertEqual(result["terminal_outcome"], "budget_stop")
         self.assertIn("semantic-alignment", result["progress_by_item"]["work/123"]["completed_roles"])
         self.assertNotIn("evidence-rollup", result["progress_by_item"]["work/123"]["completed_roles"])
+
+    def test_cycle_adapter_terminal_retains_settled_observations_after_each_budget_exhaustion(self):
+        for limit in ("max_steps", "max_claims", "max_roles"):
+            with self.subTest(limit=limit):
+                h = CycleAdapterHarness(**{limit: 1})
+                result = h.run()
+                self.assert_resolved(h, result)
+                self.assertEqual(result["failure"], "budget_stop")
+                self.assertEqual((h.claim_count, h.worker_count, h.record_count), (1, 1, 1))
+                settled = next(p for p in h.events if p["event"] == "claim_settled")
+                terminal = h.events[-2]
+                self.assertEqual(terminal["event"], "terminal")
+                self.assertEqual(terminal["counters"], settled["counters"])
+                for key in ("operation_id", "source_id", "claim_key", "invocation_id", "result_sha256", "stored_result_sha256", "effects"):
+                    self.assertEqual(terminal[key], settled[key])
+                self.assertEqual(result["progress_by_item"]["work/123"],
+                    {"run_id": "work-123-invoke-1", "completed_roles": ["implementation"]})
+
+    def test_cycle_adapter_terminal_retains_acknowledged_unacquired_claim_after_budget_stop(self):
+        h = CycleAdapterHarness(max_claims=1)
+        h.claim_none = True
+        result = h.run()
+        self.assert_resolved(h, result)
+        self.assertEqual(result["failure"], "budget_stop")
+        self.assertEqual((h.claim_count, h.worker_count, h.record_count), (1, 0, 0))
+        previous, terminal = h.events[-3], h.events[-2]
+        self.assertEqual(previous["event"], "claim_not_acquired")
+        self.assertEqual(terminal["counters"], previous["counters"])
+        self.assertEqual(terminal["source_id"], "work/123")
+        self.assertEqual(terminal["effects"], previous["effects"])
+        self.assertEqual(terminal["effects"]["claim"], {"attempted": True, "ack": "acknowledged"})
+        self.assertIsNone(terminal["claim_key"])
+        self.assertEqual(result["progress_by_item"]["work/123"], {"run_id": None, "completed_roles": []})
+
+    def test_cycle_adapter_terminal_preserves_settlement_when_next_reservation_or_guard_refuses(self):
+        for mode in ("guard", "cancel", "clock"):
+            with self.subTest(mode=mode):
+                h = CycleAdapterHarness()
+                def progressed():
+                    return bool(h.inputs["progress_by_item"].get("work/123", {}).get("completed_roles"))
+                if mode == "guard":
+                    def changed(h, point, frame):
+                        if point == "before_step" and progressed():
+                            frame.update(changed=True, reason="input_changed", trusted_expectation=None)
+                        return frame
+                    h.guard_transform = changed
+                elif mode == "cancel":
+                    h.hooks["cancel"] = lambda h: setattr(h, "cancelled", progressed())
+                else:
+                    h.clock = lambda: float("nan") if progressed() else h.now
+                result = h.run()
+                self.assert_resolved(h, result)
+                self.assertEqual(result["failure"], {"guard": "input_changed", "cancel": "stop", "clock": "invalid_result"}[mode])
+                self.assertEqual((h.claim_count, h.worker_count, h.record_count), (1, 1, 1))
+                self.assertEqual(h.ready_count, 1)
+                settled = next(p for p in h.events if p["event"] == "claim_settled")
+                terminal = h.events[-2]
+                for key in ("operation_id", "source_id", "claim_key", "invocation_id", "result_sha256", "stored_result_sha256", "effects"):
+                    self.assertEqual(terminal[key], settled[key])
+                self.assertEqual(terminal["counters"]["steps"], settled["counters"]["steps"] + (mode == "guard"))
+                self.assertTrue(math.isfinite(result["elapsed_seconds"]))
+                self.assertEqual(result["progress_by_item"]["work/123"],
+                    {"run_id": "work-123-invoke-1", "completed_roles": ["implementation"]})
+                self.assertEqual(h.rows["work/123"]["result"], h.results[0][1])
 
     def test_cycle_adapter_stop_before_claim_and_stop_after_claim_no_launch_settlement(self):
         h = CycleAdapterHarness()
