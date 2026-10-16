@@ -1,5 +1,5 @@
 ---
-# atlas-tools-generated: source=skills/plan/SKILL.md manifest=atlas-tools.v1 checksum=sha256:9bc00f07291f74ce808a31f3acbbc579cc862fd9507be586b62a1b1ba8b5f72b
+# atlas-tools-generated: source=skills/plan/SKILL.md manifest=atlas-tools.v1 checksum=sha256:4a616c782b12654f1e4fc903f0b4e39f113448282c1b2ebde0b868650f428fca
 # atlas-tools-generated-end
 name: plan
 description: Orchestrate the /plan workflow to create or update the current plan artifact (autonamed by the planning workflow) as the planning write surface and implementation plan. Use when the user runs /plan, asks to create a plan, or wants to progress planning stages with validation and reviews.
@@ -18,6 +18,7 @@ Agentic review mode must run as dry-run review/proposal work unless the user exp
 Use this mode for new plans, old plans that are not in current shape, and previously reviewed or approved plans. For old or approved plans, treat existing `Pass`, `Approved`, projection, and dispatch claims as stale until the re-entry audit and agentic review findings are dispositioned. If implementation-critical intent is missing, interrogate the user with targeted questions and keep the plan blocked until the answer is recorded.
 
 ## Core rules
+- **Reader check before delivery**: use [plain-technical-english](../plain-technical-english/SKILL.md) for new or materially changed prose, section-owner drafts, and user-facing reports. Apply its meaning rubric through the existing Human Readability Review. Preserve required schemas, exact quotes, commands, and evidence. Deterministic structure checks do not prove understandable reasoning; the reviewing agent must explain the result, actors, conditions, reason, and uncertainty from the text. Do not bulk-rewrite old plans.
 - The current markdown plan artifact is the planning write surface; do not assume a fixed filename.
 - **Substance before mechanics**: Product/system sections (`Problem Definition`, `Challenge Artifacts`, `Technical Plan`) must describe the real workflow failure/opportunity, desired behavior, and engineering approach. Planning machinery, authority contracts, projection, and dispatch policy belong in `Plan State`, `Implementation Plan`, `Automation Issue Manifest`, and `Execution Mechanics / Automation Appendix`.
 - **Zero-interaction implementer standard**: assume future build agents cannot ask the user questions and have no prior knowledge. If an implementation-critical fact is missing, ask now, record a decision boundary, or keep the gate failing. Do not fill gaps with vague defaults.
