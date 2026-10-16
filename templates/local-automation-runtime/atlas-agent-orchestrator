@@ -819,6 +819,383 @@ def _decode_cycle_receipt(raw: bytes) -> list[dict]:
     return copy.deepcopy(events)
 
 
+class _CycleJournal:
+    """Durable local receipt writer; successful returns alone acknowledge writes."""
+    _PATCH = {"event", "elapsed_seconds", "counters", "operation_id", "source_id", "claim_key",
+              "invocation_id", "effects", "result_sha256", "stored_result_sha256",
+              "controller_reason", "terminal_outcome", "unresolved"}
+    _IDENTITY = ("operation_id", "source_id", "claim_key", "invocation_id", "result_sha256", "stored_result_sha256")
+
+    def __init__(self, queue_path: str, pins: dict, pins_raw_sha256: str, limits: dict, *,
+                 cycle_id: str, acknowledged_closures: dict):
+        self._pins = _decode_cycle_pins(self._line(pins)[:-1])
+        if queue_path != self._pins["queue_path"] or type(acknowledged_closures) is not dict:
+            raise ValueError("journal queue or closure custody mismatch")
+        self._owned = {"schema_version": 1, "kind": "atlas-local-supervisor-event", "queue_path": queue_path,
+            "queue_key": hashlib.sha256(queue_path.encode("utf-8")).hexdigest(), "cycle_id": cycle_id,
+            "initialization_ack": "acknowledged", "pins_sha256": pins_raw_sha256,
+            "admitted_fingerprints": {row["item_id"]: row["immutable_sha256"] for row in self._pins["item_closure"]
+                                      if row["item_id"] in self._pins["admitted_item_ids"]}, "limits": copy.deepcopy(limits)}
+        self._operations = {row["item_id"]: row["operation_id"] for row in self._pins["item_closure"]}
+        self._closures = acknowledged_closures
+        self._pid = os.getpid()
+        self._fds = []
+        self._stream = None
+        self._directory = self._lock = None
+        self._events, self._raw = [], b""
+        self._opened = self._closed = self._poisoned = self._released = self._started = False
+        probe = {"event": "opened", "elapsed_seconds": 0, "counters": dict.fromkeys(
+            ("steps", "claims_reserved", "roles_reserved", "observed_completed_roles"), 0),
+            **dict.fromkeys(self._IDENTITY), "effects": self._empty_effects(), "controller_reason": None,
+            "terminal_outcome": None, "unresolved": False}
+        _decode_cycle_receipt(self._line(self._event(probe, [])))
+
+    @staticmethod
+    def _line(value: dict) -> bytes:
+        return (json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                           allow_nan=False) + "\n").encode("utf-8")
+
+    @staticmethod
+    def _empty_effects() -> dict:
+        return {key: {"attempted": False, "ack": "not_attempted"} for key in ("claim", "launch", "result")}
+
+    def _event(self, patch: dict, events: list) -> dict:
+        if type(patch) is not dict or set(patch) != self._PATCH:
+            raise ValueError("journal requires exactly the thirteen adapter fields")
+        return copy.deepcopy(patch) | copy.deepcopy(self._owned) | {
+            "seq": len(events), "prior_event_acknowledged": len(events) - 1 if events else None}
+
+    @classmethod
+    def _transition(cls, events: list, current: dict) -> None:
+        def require(ok, message):
+            if not ok:
+                raise ValueError(message)
+        name = current["event"]
+        none = cls._empty_effects()
+        if not events:
+            require(name == "opened" and not any(current["counters"].values())
+                and all(current[key] is None for key in cls._IDENTITY)
+                and current["effects"] == none and not current["unresolved"]
+                and current["controller_reason"] is None and current["terminal_outcome"] is None,
+                "invalid initial opened patch")
+            return
+        previous = events[-1]
+        before = previous["event"]
+        edges = {"opened": {"step_started", "terminal"}, "step_started": {"claim_intent", "terminal"},
+            "claim_intent": {"claimed", "claim_not_acquired", "terminal"},
+            "claimed": {"launch_intent", "result_intent", "terminal"},
+            "claim_not_acquired": {"step_started", "terminal"},
+            "launch_intent": {"worker_returned", "result_intent", "terminal"},
+            "worker_returned": {"result_intent", "terminal"},
+            "result_intent": {"result_acknowledged", "terminal"},
+            "result_acknowledged": {"claim_settled", "terminal"},
+            "claim_settled": {"step_started", "terminal"}, "terminal": {"closed"}, "closed": set()}
+        require(name in edges[before], "illegal receipt transition")
+        delta = {key: current["counters"][key] - previous["counters"][key] for key in current["counters"]}
+        aborted_step = name == "terminal" and before in {"opened", "claim_not_acquired", "claim_settled"}
+        reservation_kind = {"step_started": "step", "claim_intent": "claim", "launch_intent": "launch"}.get(name)
+        if aborted_step and delta["steps"] == 1:
+            reservation_kind = "step"
+        reservation = None
+        if reservation_kind is not None:
+            # Check only A1's integer admission from the prior counters. Receipt
+            # time is observed after reservation and cannot reconstruct its
+            # earlier cancellation/deadline observation.
+            budget = {key: current["limits"][key] for key in
+                      ("max_steps", "max_claims", "max_roles", "role_max", "cycle_seconds")}
+            state = {key: previous["counters"][key] for key in ("steps", "claims_reserved", "roles_reserved")}
+            reservation = _bounded_budget_reduce(budget, state | {"cancelled": False, "cancel_reason": None},
+                {"kind": reservation_kind, "elapsed_seconds": 0, "stop_requested": False})
+            require(reservation["allowed"], "reservation contradicts prior integer budget capacity")
+        if name == "step_started":
+            require(delta == {"steps": 1, "claims_reserved": 0, "roles_reserved": 0, "observed_completed_roles": 0}
+                and all(current[key] is None for key in cls._IDENTITY) and current["effects"] == none,
+                "step must reserve once and reset only settled identities")
+        else:
+            allowed = "claims_reserved" if name == "claim_intent" else "roles_reserved" if name == "launch_intent" else "observed_completed_roles" if name == "claim_settled" else "steps" if aborted_step else None
+            require(all(value == 0 for key, value in delta.items() if key != allowed), "unexpected counter change")
+            if name == "claim_intent":
+                require(delta[allowed] == 1, "claim requires one reservation")
+            elif name == "launch_intent":
+                require(delta[allowed] == reservation["role_allowance"], "launch requires the exact remaining role allowance")
+            elif name == "claim_settled":
+                claimed = next(event for event in reversed(events) if event["event"] == "claimed")
+                allowance = current["counters"]["roles_reserved"] - claimed["counters"]["roles_reserved"]
+                require(0 <= delta[allowed] <= allowance, "observed progress exceeds this claim's reservation")
+            elif aborted_step:
+                require(0 <= delta["steps"] <= 1, "terminal can retain only one aborted step reservation")
+            if name != "claim_intent":
+                additions = {"claimed": {"claim_key"}, "worker_returned": {"invocation_id", "result_sha256"},
+                    "result_intent": {"result_sha256"} if before in {"claimed", "launch_intent"} else set(),
+                    "claim_settled": {"stored_result_sha256"},
+                    "terminal": {"stored_result_sha256"} if before == "result_acknowledged" else set()}.get(name, set())
+                for key in cls._IDENTITY:
+                    if previous[key] is not None or key not in additions:
+                        require(current[key] == previous[key], "held identity or digest changed")
+            if name not in {"terminal", "closed"}:
+                require(current["operation_id"] is not None and current["source_id"] is not None,
+                        "claim event needs operation and source identity")
+        effects = copy.deepcopy(previous["effects"])
+        if name == "claim_intent":
+            effects = none
+            effects["claim"] = {"attempted": False, "ack": "pending"}
+            require(current["claim_key"] is None and current["invocation_id"] is None
+                and current["result_sha256"] is None and current["stored_result_sha256"] is None,
+                "claim intent invents later observations")
+        elif name in {"claimed", "claim_not_acquired"}:
+            effects["claim"] = {"attempted": True, "ack": "acknowledged"}
+            require((current["claim_key"] is not None) == (name == "claimed")
+                and all(current[key] is None for key in ("invocation_id", "result_sha256", "stored_result_sha256")),
+                "claim acknowledgment has invalid observations")
+        elif name == "launch_intent":
+            effects["launch"] = {"attempted": False, "ack": "pending"}
+            require(current["claim_key"] is not None and all(current[key] is None for key in
+                ("invocation_id", "result_sha256", "stored_result_sha256")), "launch intent lacks held claim")
+        elif name == "worker_returned":
+            effects["launch"] = {"attempted": True, "ack": "acknowledged"}
+            require(current["result_sha256"] is not None and current["stored_result_sha256"] is None,
+                    "worker return needs the original result digest")
+        elif name == "result_intent":
+            if before in {"claimed", "launch_intent"}:
+                effects["launch"] = none["launch"]
+                require(current["invocation_id"] is None, "no-launch settlement invents invocation")
+            effects["result"] = {"attempted": False, "ack": "pending"}
+            require(current["result_sha256"] is not None and current["stored_result_sha256"] is None,
+                    "result intent needs original result only")
+        elif name == "result_acknowledged":
+            effects["result"] = {"attempted": True, "ack": "acknowledged"}
+            require(current["stored_result_sha256"] is None, "result acknowledgment precedes verifying read")
+        elif name == "claim_settled":
+            require(current["result_sha256"] is not None and current["stored_result_sha256"] == current["result_sha256"],
+                    "settlement requires matching fresh result digest")
+            require(current["effects"]["launch"]["attempted"] or delta["observed_completed_roles"] == 0,
+                    "no-launch settlement cannot observe new completed roles")
+        if name == "step_started":
+            effects = none
+        if name == "terminal":
+            require(current["controller_reason"] is not None and current["terminal_outcome"] is not None,
+                    "terminal requires explicit assessment")
+            settled = before in {"opened", "step_started", "claim_not_acquired", "claim_settled"}
+            require(settled or current["unresolved"], "unfinished effect cannot close as settled")
+            for key in effects:
+                old, new = effects[key], current["effects"][key]
+                require(new == old or (current["unresolved"] and old["ack"] == "pending"
+                    and new["attempted"] and new["ack"] in {"acknowledged", "unknown"}),
+                    "terminal erased or invented effect observation")
+            require(current["unresolved"] or all(v["ack"] not in {"pending", "unknown"} for v in current["effects"].values()),
+                    "unresolved effect cannot close")
+        elif name == "closed":
+            require(not previous["unresolved"] and not current["unresolved"], "uncertain cycle cannot close")
+            require(all(current[key] == previous[key] for key in cls._PATCH if key != "event"),
+                    "closed must preserve the terminal patch exactly")
+        else:
+            require(current["effects"] == effects, "effect observation contradicts transition")
+            require(not current["unresolved"] and current["controller_reason"] is None
+                and current["terminal_outcome"] is None, "nonterminal event contains terminal assessment")
+
+    def _usable(self):
+        if os.getpid() != self._pid or self._poisoned or self._released or self._closed:
+            raise ValueError("journal is poisoned, closed, released or inherited")
+
+    def _regular(self, fd):
+        import stat
+        value = os.fstat(fd)
+        if not stat.S_ISREG(value.st_mode) or value.st_nlink != 1:
+            raise ValueError("journal requires singly linked regular files")
+        return value
+
+    def _directory_child(self, parent, name):
+        try:
+            os.mkdir(name, mode=0o700, dir_fd=parent)
+        except FileExistsError:
+            pass
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        self._fds.append(fd)
+        os.fsync(fd)
+        os.fsync(parent)
+        return fd
+
+    def _read_regular(self, parent, name):
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            self._regular(fd)
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                return stream.read()
+        finally:
+            os.close(fd)
+
+    def _inspect_queue(self, parent, name):
+        # Normalize only the accepted store's container aliases; never mutate it.
+        def pairs(rows):
+            result = {}
+            for key, value in rows:
+                if key in result:
+                    raise ValueError("duplicate queue key")
+                result[key] = value
+            return result
+        payload = json.loads(self._read_regular(parent, name).decode("utf-8"), object_pairs_hook=pairs,
+            parse_constant=lambda value: (_ for _ in ()).throw(ValueError("nonfinite queue constant")))
+        rows = payload if type(payload) is list else payload.get("work_items", payload.get("items", [])) if type(payload) is dict else None
+        if type(rows) is dict:
+            rows = list(rows.values())
+        if type(rows) is not list or any(type(row) is not dict for row in rows):
+            raise ValueError("invalid queue work items")
+        for row in rows:
+            uncertainty = row.get("process_uncertainty")
+            state = atlas_work_items.item_state(row)
+            if state in atlas_work_items.ACTIVE_STATES or (
+                row.get("claim") is not None and state not in atlas_work_items.TERMINAL_STATES | {"blocked"}
+            ) or (uncertainty is not None and (
+                type(uncertainty) is not dict or uncertainty.get("status") != "resolved")
+            ):
+                raise ValueError("queue retains active claim or process uncertainty")
+
+    def _inspect_history(self):
+        names = sorted(os.listdir(self._directory))
+        for key in self._closures:
+            if type(key) is tuple and key and key[0] == self._owned["queue_key"]:
+                if (len(key) != 2 or type(key[1]) is not str or re.fullmatch("[0-9a-f]{32}", key[1]) is None
+                    or key[1] + ".jsonl" not in names):
+                    raise ValueError("known prior closure receipt is missing or misidentified")
+        for name in names:
+            if name == "controller.lock":
+                continue
+            if re.fullmatch("[0-9a-f]{32}\\.jobs", name):
+                fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=self._directory)
+                os.close(fd)
+                if name[:-5] != self._owned["cycle_id"] and name[:-5] + ".jsonl" not in names:
+                    raise ValueError("jobs directory has no prior receipt")
+                continue
+            if re.fullmatch("[0-9a-f]{32}\\.jsonl", name) is None:
+                raise ValueError("unrecognized queue-state entry")
+            raw = self._read_regular(self._directory, name)
+            events = _decode_cycle_receipt(raw)
+            if raw != b"".join(self._line(event) for event in events):
+                raise ValueError("receipt bytes are not canonical")
+            for index, event in enumerate(events):
+                self._transition(events[:index], event)
+            last = events[-1]
+            key = (self._owned["queue_key"], name[:-6])
+            if (last["event"] != "closed" or last["unresolved"] or last["queue_path"] != self._owned["queue_path"]
+                or last["cycle_id"] != name[:-6] or self._closures.get(key) != hashlib.sha256(raw.splitlines(keepends=True)[-1]).hexdigest()):
+                raise ValueError("prior receipt lacks still-held closure acknowledgment")
+
+    def acquire_and_open(self, open_patch: dict) -> None:
+        import fcntl
+        self._usable()
+        if self._started:
+            raise ValueError("journal initialization cannot repeat")
+        self._started = True
+        try:
+            event = self._event(open_patch, [])
+            _decode_cycle_receipt(self._line(event))
+            self._transition([], event)
+            # Each ancestor is opened individually without following a link.
+            parent = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            self._fds.append(parent)
+            components = self._owned["queue_path"].split("/")[1:]
+            for component in components[:-1]:
+                parent = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                self._fds.append(parent)
+            self._inspect_queue(parent, components[-1])
+            state = self._directory_child(parent, ".atlas-supervisor")
+            self._directory = self._directory_child(state, self._owned["queue_key"])
+            try:
+                self._lock = os.open("controller.lock", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                     0o600, dir_fd=self._directory)
+            except FileExistsError:
+                self._lock = os.open("controller.lock", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                     dir_fd=self._directory)
+            self._regular(self._lock)
+            fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.fsync(self._lock)
+            os.fsync(self._directory)
+            self._inspect_history()
+            # Reobserve the replaceable queue after lock acquisition, without
+            # binding its inode as the durable queue identity.
+            self._inspect_queue(parent, components[-1])
+            fd = os.open(self._owned["cycle_id"] + ".jsonl", os.O_WRONLY | os.O_APPEND | os.O_CREAT
+                         | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=self._directory)
+            try:
+                self._regular(fd)
+                self._stream = os.fdopen(fd, "ab", buffering=0)
+            except Exception:
+                os.close(fd)
+                raise
+            self._opened = True
+            self._append(open_patch, creation=True)
+        except Exception:
+            self._poisoned = True
+            raise
+
+    def _append(self, patch: dict, *, creation=False) -> None:
+        self._usable()
+        if not self._opened:
+            raise ValueError("journal has not opened")
+        try:
+            event = self._event(patch, self._events)
+            line = self._line(event)
+            _decode_cycle_receipt(self._raw + line)
+            self._transition(self._events, event)
+            if event["source_id"] is not None and (event["source_id"] not in self._owned["admitted_fingerprints"]
+                or event["operation_id"] != self._operations[event["source_id"]]):
+                raise ValueError("receipt operation is outside admitted identity")
+            if self._stream.write(line) != len(line):
+                raise OSError("short receipt write; acknowledgment unknown")
+            self._stream.flush()
+            os.fsync(self._stream.fileno())
+            if creation:
+                os.fsync(self._directory)
+            self._events.append(event)
+            self._raw += line
+        except Exception:
+            self._poisoned = True
+            raise
+
+    def append(self, patch: dict) -> None:
+        if type(patch) is dict and patch.get("event") in {"opened", "closed"}:
+            self._poisoned = True
+            raise ValueError("opened and closed belong to their lifecycle methods")
+        self._append(patch)
+
+    def close(self, final_patch: dict) -> tuple[str, str, str]:
+        self._usable()
+        if type(final_patch) is not dict or final_patch.get("event") != "terminal" or final_patch.get("unresolved") is not False:
+            self._poisoned = True
+            raise ValueError("close requires a settled terminal patch")
+        self._append(final_patch)
+        closed = copy.deepcopy(final_patch)
+        closed["event"] = "closed"
+        self._append(closed)
+        digest = hashlib.sha256(self._line(self._events[-1])).hexdigest()
+        key = (self._owned["queue_key"], self._owned["cycle_id"])
+        self._closures[key] = digest
+        self._closed = True
+        return (*key, digest)
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        error = None
+        descriptors = list(reversed(self._fds))
+        if self._lock is not None:
+            descriptors.insert(0, self._lock)
+        try:
+            if self._stream is not None:
+                self._stream.close()
+        except Exception as exc:
+            error = exc
+        for fd in descriptors:
+            try:
+                os.close(fd)
+            except Exception as exc:
+                error = error or exc
+        if error is not None:
+            self._poisoned = True
+            raise error
+
+
 def _run_bounded_cycle(inputs: dict, *, provider, worker_factory, monotonic,
                        cancellation, journal, guard) -> dict:
     """Run one private finite cycle through acknowledged public seams only.

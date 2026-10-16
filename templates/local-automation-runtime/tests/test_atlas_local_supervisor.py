@@ -1332,5 +1332,547 @@ class CycleAdapterTests(unittest.TestCase):
                     and call.func.id == "_run_bounded_cycle" for call in ast.walk(node)))
 
 
+class CycleJournalTests(unittest.TestCase):
+    def make(self, *, h=None, directory=None, cycle="b" * 32, closures=None):
+        import tempfile
+        if directory is None:
+            temporary = tempfile.TemporaryDirectory(prefix="atlas-journal-")
+            self.addCleanup(temporary.cleanup)
+            directory = Path(temporary.name)
+        h = h or CycleAdapterHarness(role_max=3)
+        queue = directory / "queue.json"
+        if not queue.exists():
+            queue.write_text(json.dumps({"version": 1, "work_items": []}))
+        h.inputs.update(queue_path=str(queue), pins_raw_sha256="e" * 64, cycle_id=cycle)
+        pins = pins_fixture()
+        pins.update(queue_path=str(queue), admitted_item_ids=sorted(h.ids), item_closure=[
+            {"item_id": sid, "operation_id": h.rows[sid]["operation_id"], "execution_checkout": "/work/repo",
+             "depends_on": [], "immutable_sha256": str(index + 3) * 64} for index, sid in enumerate(sorted(h.ids))])
+        closures = {} if closures is None else closures
+        journal = orchestrator._CycleJournal(str(queue), pins, h.inputs["pins_raw_sha256"], h.inputs["limits"],
+            cycle_id=cycle, acknowledged_closures=closures)
+        self.addCleanup(journal.release)
+        h.journal = journal
+        state = directory / ".atlas-supervisor" / hashlib.sha256(str(queue).encode()).hexdigest()
+        return h, journal, state, closures
+
+    def patches(self):
+        h = CycleAdapterHarness(role_max=5)
+        h.run()
+        return copy.deepcopy(h.events)
+
+    def open_to(self, patches, target):
+        h, journal, state, closures = self.make(h=CycleAdapterHarness(role_max=5))
+        for patch in patches:
+            if patch["event"] == "opened": journal.acquire_and_open(patch)
+            elif patch["event"] == "terminal": journal.close(patch)
+            elif patch["event"] != "closed": journal.append(patch)
+            if patch["event"] == target: break
+        return h, journal, state, closures
+
+    def test_cycle_journal_real_adapter_staged_receipt_exact_raw_digest_and_closure(self):
+        h, journal, state, closures = self.make()
+        result = h.run()
+        self.assertEqual(result["terminal_outcome"], "completed")
+        self.assertFalse(result["unresolved"])
+        raw = (state / (h.inputs["cycle_id"] + ".jsonl")).read_bytes()
+        events = orchestrator._decode_cycle_receipt(raw)
+        self.assertEqual([e["event"] for e in events].count("claim_settled"), 2)
+        self.assertEqual(events[-1]["event"], "closed")
+        self.assertEqual(events[-1]["counters"], result["counters"])
+        self.assertEqual(events[-1]["pins_sha256"], "e" * 64)
+        digest = hashlib.sha256(raw.splitlines(keepends=True)[-1]).hexdigest()
+        self.assertEqual(result["closure_witness"], (state.name, h.inputs["cycle_id"], digest))
+        self.assertEqual(closures[(state.name, h.inputs["cycle_id"])], digest)
+        self.assertEqual(raw, b"".join(journal._line(event) for event in events))
+        self.assertTrue(journal._released)
+
+    def test_cycle_journal_real_adapter_no_launch_before_and_after_launch_intent(self):
+        for point in ("claim_applied", "factory"):
+            with self.subTest(point=point):
+                h, journal, state, closures = self.make()
+                h.hooks[point] = lambda h: setattr(h, "cancelled", True)
+                result = h.run()
+                self.assertEqual((h.worker_count, h.record_count), (0, 1))
+                self.assertFalse(result["unresolved"])
+                events = journal._events
+                intent = next(e for e in events if e["event"] == "result_intent")
+                self.assertEqual(intent["effects"]["launch"], {"attempted": False, "ack": "not_attempted"})
+                self.assertIsNone(intent["invocation_id"])
+                self.assertEqual(any(e["event"] == "launch_intent" for e in events), point == "factory")
+                self.assertIsNotNone(result["closure_witness"])
+
+    def test_cycle_journal_constructor_is_pure_and_retains_frozen_copies(self):
+        from unittest.mock import patch
+        h, journal, state, closures = self.make()
+        with patch.object(orchestrator.os, "open", side_effect=AssertionError("constructor IO")):
+            duplicate = orchestrator._CycleJournal(h.inputs["queue_path"], journal._pins, "f" * 64,
+                h.inputs["limits"], cycle_id="c" * 32, acknowledged_closures={})
+        h.inputs["limits"]["max_claims"] = 999
+        self.assertNotEqual(journal._owned["limits"], h.inputs["limits"])
+        duplicate.release()
+        self.assertFalse(state.exists())
+
+    def test_cycle_journal_same_process_witness_allows_next_cycle_but_missing_or_changed_witness_refuses(self):
+        h, journal, state, closures = self.make()
+        self.assertFalse(h.run()["unresolved"])
+        directory = state.parent.parent
+        fresh, next_journal, _, _ = self.make(directory=directory, cycle="c" * 32, closures=closures)
+        self.assertFalse(fresh.run()["unresolved"])
+        self.assertEqual(fresh.worker_count, 2)
+        for held in ({}, dict.fromkeys(closures, "0" * 64)):
+            with self.subTest(held=bool(held)):
+                other, candidate, _, _ = self.make(directory=directory, cycle="d" * 32, closures=held)
+                result = other.run()
+                self.assertTrue(result["unresolved"])
+                self.assertEqual((other.claim_count, other.worker_count), (0, 0))
+                self.assertFalse((state / ("d" * 32 + ".jsonl")).exists())
+
+    def test_cycle_journal_new_process_refuses_readable_closed_receipt(self):
+        import subprocess
+        h, journal, state, closures = self.make()
+        self.assertFalse(h.run()["unresolved"])
+        script = """import importlib.machinery,importlib.util,json,sys
+from pathlib import Path
+sys.path.insert(0,str(Path(sys.argv[1]).parent))
+loader=importlib.machinery.SourceFileLoader('journal_child',sys.argv[1]);spec=importlib.util.spec_from_loader(loader.name,loader);m=importlib.util.module_from_spec(spec);loader.exec_module(m)
+data=json.loads(sys.argv[2]);j=m._CycleJournal(data['queue'],data['pins'],data['digest'],data['limits'],cycle_id='d'*32,acknowledged_closures={})
+try:
+ j.acquire_and_open(data['patch'])
+except ValueError as error:
+ print(str(error));sys.exit(0)
+finally:j.release()
+sys.exit(3)
+"""
+        data = {"queue": h.inputs["queue_path"], "pins": journal._pins, "digest": "e" * 64,
+                "limits": h.inputs["limits"], "patch": self.patches()[0]}
+        child = subprocess.run([sys.executable, "-B", "-c", script, str(ROOT / "atlas-agent-orchestrator"), json.dumps(data)],
+            capture_output=True, text=True, timeout=5)
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertIn("still-held closure", child.stdout)
+        self.assertFalse((state / ("d" * 32 + ".jsonl")).exists())
+
+    def test_cycle_journal_nonblocking_competitor_child_cannot_create_receipt(self):
+        import subprocess
+        h, journal, state, closures = self.make(h=CycleAdapterHarness(role_max=5))
+        journal.acquire_and_open(self.patches()[0])
+        script = """import importlib.machinery,importlib.util,json,sys
+from pathlib import Path
+sys.path.insert(0,str(Path(sys.argv[1]).parent))
+loader=importlib.machinery.SourceFileLoader('journal_competitor',sys.argv[1]);spec=importlib.util.spec_from_loader(loader.name,loader);m=importlib.util.module_from_spec(spec);loader.exec_module(m)
+d=json.loads(sys.argv[2]);j=m._CycleJournal(d['queue'],d['pins'],'e'*64,d['limits'],cycle_id='c'*32,acknowledged_closures={})
+try:
+ j.acquire_and_open(d['patch'])
+except BlockingIOError:
+ print('contended');sys.exit(0)
+finally:j.release()
+sys.exit(3)
+"""
+        data = {"queue": h.inputs["queue_path"], "pins": journal._pins, "limits": h.inputs["limits"], "patch": self.patches()[0]}
+        child = subprocess.run([sys.executable, "-B", "-c", script, str(ROOT / "atlas-agent-orchestrator"), json.dumps(data)],
+            capture_output=True, text=True, timeout=5)
+        self.assertEqual(child.returncode, 0, child.stderr)
+        self.assertEqual(child.stdout.strip(), "contended")
+        other, candidate, _, _ = self.make(directory=state.parent.parent, cycle="c" * 32)
+        result = other.run()
+        self.assertTrue(result["unresolved"])
+        self.assertEqual(other.claim_count, 0)
+        self.assertFalse((state / ("c" * 32 + ".jsonl")).exists())
+        self.assertTrue((state / "controller.lock").is_file())
+
+    def test_cycle_journal_queue_replace_keeps_path_identity_and_hardlinks_symlinks_refuse(self):
+        import os
+        h, journal, state, closures = self.make()
+        old_inode = Path(h.inputs["queue_path"]).stat().st_ino
+        replacement = state.parent.parent / "replacement"
+        replacement.write_text('{"work_items": []}')
+        replacement.replace(h.inputs["queue_path"])
+        self.assertNotEqual(Path(h.inputs["queue_path"]).stat().st_ino, old_inode)
+        self.assertFalse(h.run()["unresolved"])
+        for kind in ("queue_link", "queue_hardlink", "state_link", "key_link", "lock_link", "receipt_link"):
+            with self.subTest(kind=kind):
+                h, journal, state, closures = self.make()
+                queue = Path(h.inputs["queue_path"])
+                target = queue.parent / "target"
+                if kind in {"queue_link", "queue_hardlink"}:
+                    queue.rename(target)
+                    os.symlink(target, queue) if kind == "queue_link" else os.link(target, queue)
+                elif kind == "state_link":
+                    target.mkdir(); os.symlink(target, queue.parent / ".atlas-supervisor")
+                elif kind == "key_link":
+                    state.parent.mkdir(); target.mkdir(); os.symlink(target, state)
+                else:
+                    state.mkdir(parents=True)
+                    target.write_text("{}")
+                    os.symlink(target, state / ("controller.lock" if kind == "lock_link" else "a" * 32 + ".jsonl"))
+                result = h.run()
+                self.assertTrue(result["unresolved"])
+                self.assertEqual((h.claim_count, h.worker_count), (0, 0))
+
+    def test_cycle_journal_active_claim_or_unresolved_process_refuses_before_open(self):
+        for row in ({"id": "x", "status": "running", "claim": {}},
+                    {"id": "x", "status": "ready", "process_uncertainty": {"status": "unresolved"}}):
+            with self.subTest(row=row):
+                h, journal, state, closures = self.make()
+                Path(h.inputs["queue_path"]).write_text(json.dumps({"work_items": [row]}))
+                result = h.run()
+                self.assertTrue(result["unresolved"])
+                self.assertEqual(h.claim_count, 0)
+                self.assertFalse(state.exists())
+
+    def test_cycle_journal_every_initialization_sync_failure_prevents_claim_and_never_retries(self):
+        from unittest.mock import patch
+        real_sync = orchestrator.os.fsync
+        for ordinal in range(1, 9):
+            with self.subTest(ordinal=ordinal):
+                h, journal, state, closures = self.make()
+                calls = []
+                def fail_sync(fd):
+                    calls.append(fd)
+                    if len(calls) == ordinal: raise OSError("synthetic initialization sync failure")
+                    return real_sync(fd)
+                with patch.object(orchestrator.os, "fsync", side_effect=fail_sync): result = h.run()
+                self.assertTrue(result["unresolved"])
+                self.assertEqual((h.claim_count, h.worker_count), (0, 0))
+                self.assertEqual(len(calls), ordinal)
+                self.assertEqual(closures, {})
+                self.assertTrue(journal._released)
+
+    def test_cycle_journal_initialization_create_open_and_lock_failures_prevent_effects(self):
+        from unittest.mock import patch
+        import fcntl
+        for kind in ("mkdir_state", "mkdir_key", "open_state", "open_key", "open_lock", "open_receipt", "lock"):
+            with self.subTest(kind=kind):
+                h, journal, state, closures = self.make()
+                target = {"mkdir_state": ".atlas-supervisor", "mkdir_key": state.name, "open_state": ".atlas-supervisor",
+                          "open_key": state.name, "open_lock": "controller.lock", "open_receipt": "b" * 32 + ".jsonl"}.get(kind)
+                module, method = (fcntl, "flock") if kind == "lock" else (orchestrator.os, "mkdir" if kind.startswith("mkdir") else "open")
+                real = getattr(module, method)
+                calls = []
+                def fail(name, *args, **kwargs):
+                    if kind == "lock" or name == target:
+                        calls.append(name)
+                        raise OSError("synthetic initialization operation failure")
+                    return real(name, *args, **kwargs)
+                with patch.object(module, method, side_effect=fail): result = h.run()
+                self.assertEqual(len(calls), 1)
+                self.assertTrue(result["unresolved"])
+                self.assertEqual((h.claim_count, h.worker_count), (0, 0))
+
+    def test_cycle_journal_every_transition_write_flush_sync_and_short_write_poison(self):
+        from unittest.mock import patch
+        names = [p["event"] for p in self.patches()]
+        for event in names:
+            for fault in ("write", "short", "flush", "sync"):
+                with self.subTest(event=event, fault=fault):
+                    h, journal, state, closures = self.make(h=CycleAdapterHarness(role_max=5))
+                    original_append, real_sync = journal._append, orchestrator.os.fsync
+                    reached = []
+                    class FaultStream:
+                        def __init__(self, stream): self.stream = stream
+                        def write(self, data):
+                            reached.append("write")
+                            if fault == "write": raise OSError("synthetic write failure")
+                            if fault == "short": return self.stream.write(data[:len(data)//2])
+                            return self.stream.write(data)
+                        def flush(self):
+                            reached.append("flush")
+                            if fault == "flush": raise OSError("synthetic flush failure")
+                            return self.stream.flush()
+                        def fileno(self): return self.stream.fileno()
+                        def close(self): return self.stream.close()
+                    def append(patch_value, *, creation=False):
+                        if patch_value["event"] == event:
+                            journal._stream = FaultStream(journal._stream)
+                        return original_append(patch_value, creation=creation)
+                    def sync(fd):
+                        if fault == "sync" and reached and journal._stream is not None and fd == journal._stream.fileno():
+                            reached.append("sync")
+                            raise OSError("synthetic receipt sync failure")
+                        return real_sync(fd)
+                    journal._append = append
+                    with patch.object(orchestrator.os, "fsync", side_effect=sync): result = h.run()
+                    self.assertTrue(reached)
+                    self.assertTrue(result["unresolved"])
+                    self.assertIsNone(result["closure_witness"])
+                    self.assertEqual(closures, {})
+                    self.assertTrue(journal._poisoned)
+                    self.assertNotEqual(journal._events[-1]["event"] if journal._events else None, event)
+                    self.assertEqual(reached.count("write"), 1)
+                    if event in {"opened", "step_started", "claim_intent"}: self.assertEqual(h.claim_count, 0)
+                    if event in {"claimed", "launch_intent"}: self.assertEqual(h.worker_count, 0)
+                    if event in {"worker_returned", "result_intent"}: self.assertEqual(h.record_count, 0)
+
+    def test_cycle_journal_invalid_transition_field_ownership_identity_and_counters_poison_before_write(self):
+        from unittest.mock import patch
+        patches = self.patches()
+        for target in ("opened", "step_started", "claim_intent", "claimed", "launch_intent", "worker_returned", "result_intent", "result_acknowledged", "claim_settled"):
+            with self.subTest(target=target):
+                h, journal, state, closures = self.open_to(patches, target)
+                raw = journal._raw
+                invalid = copy.deepcopy(journal._events[-1])
+                invalid = {key: invalid[key] for key in journal._PATCH}
+                # Repeating any acknowledged event violates the transition table.
+                with self.assertRaises(ValueError): journal.append(invalid)
+                self.assertEqual(journal._raw, raw)
+                with self.assertRaises(ValueError): journal.close(patches[-2])
+                self.assertEqual(closures, {})
+        for mutation in (lambda p: p.update(seq=1), lambda p: p.pop("effects"),
+                         lambda p: p["counters"].update(steps=2),
+                         lambda p: p.update(operation_id="op-foreign"),
+                         lambda p: p["effects"]["claim"].update(ack="acknowledged", attempted=True)):
+            h, journal, state, closures = self.open_to(patches, "step_started")
+            value = copy.deepcopy(patches[2]); mutation(value)
+            raw = journal._raw
+            with self.assertRaises(ValueError): journal.append(value)
+            self.assertEqual(journal._raw, raw)
+
+    def test_cycle_journal_fresh_current_jobs_directory_is_not_an_orphaned_prior_cycle(self):
+        h, journal, state, closures = self.make()
+        jobs = state / (h.inputs["cycle_id"] + ".jobs")
+        jobs.mkdir(parents=True)
+        result = h.run()
+        self.assertFalse(result["unresolved"])
+        self.assertTrue(jobs.is_dir())
+        self.assertIsNotNone(result["closure_witness"])
+
+    def test_cycle_journal_settled_guard_refusal_preserves_prior_claim_observations(self):
+        # Blocked by the separately assigned accepted-A3 reset-placement repair.
+        h, journal, state, closures = self.make()
+        def changed(h, point, frame):
+            if point == "before_step" and h.worker_count:
+                frame.update(changed=True, reason="input_changed", trusted_expectation=None)
+            return frame
+        h.guard_transform = changed
+        result = h.run()
+        self.assertFalse(result["unresolved"])
+        self.assertEqual(result["failure"], "input_changed")
+        self.assertEqual((h.claim_count, h.worker_count, h.record_count), (1, 1, 1))
+        self.assertEqual(result["counters"]["steps"], 2)
+        terminal = journal._events[-2]
+        self.assertEqual(terminal["event"], "terminal")
+        self.assertEqual(terminal["source_id"], "work/123")
+        self.assertEqual(terminal["effects"]["result"]["ack"], "acknowledged")
+
+    def test_cycle_journal_guard_refusal_retains_spent_preprojection_step(self):
+        h, journal, state, closures = self.make()
+        def changed(h, point, frame):
+            if point == "before_step":
+                frame.update(changed=True, reason="input_changed", trusted_expectation=None)
+            return frame
+        h.guard_transform = changed
+        result = h.run()
+        self.assertFalse(result["unresolved"])
+        self.assertEqual(result["terminal_outcome"], "input_changed")
+        self.assertEqual((h.ready_count, h.claim_count, h.worker_count), (0, 0, 0))
+        self.assertEqual(result["counters"]["steps"], 1)
+        self.assertEqual([e["event"] for e in journal._events], ["opened", "terminal", "closed"])
+
+    def test_cycle_journal_unknown_effect_or_process_termination_never_closes(self):
+        for point, reason in (("claim_applied", "claim_unknown"), ("worker", "launch_unknown"),
+                              ("record_applied", "result_unknown"), ("process", "process_uncertain")):
+            with self.subTest(point=point):
+                h, journal, state, closures = self.make()
+                if point == "process":
+                    def uncertain(h, raw, token):
+                        raw["status"] = "blocked"
+                        raw["evidence"]["invocation_completed"] = False
+                        return raw
+                    h.worker_transform = uncertain
+                else:
+                    h.hooks[point] = lambda h: (_ for _ in ()).throw(OSError("synthetic unknown effect"))
+                result = h.run()
+                self.assertEqual(result["failure"], reason)
+                self.assertTrue(result["unresolved"])
+                self.assertEqual(journal._events[-1]["event"], "terminal")
+                self.assertEqual(closures, {})
+                self.assertNotIn("closed", [event["event"] for event in journal._events])
+                orchestrator._decode_cycle_receipt(journal._raw)
+
+    def test_cycle_journal_claim_not_acquired_spends_reservation_and_has_legal_receipt(self):
+        # Blocked by the separately assigned accepted-A3 reset-placement repair.
+        h, journal, state, closures = self.make(h=CycleAdapterHarness(max_claims=2))
+        h.claim_none = True
+        result = h.run()
+        self.assertFalse(result["unresolved"])
+        self.assertEqual(result["failure"], "budget_stop")
+        self.assertEqual((h.claim_count, h.worker_count, h.record_count), (2, 0, 0))
+        self.assertEqual([e["event"] for e in journal._events].count("claim_not_acquired"), 2)
+        self.assertEqual(result["counters"]["claims_reserved"], 2)
+        self.assertIsNotNone(result["closure_witness"])
+
+    def test_cycle_journal_initialization_order_and_existing_directory_sync_are_explicit(self):
+        import os
+        from unittest.mock import patch
+        h, journal, state, closures = self.make()
+        real_sync = orchestrator.os.fsync
+        seen = []
+        def sync(fd):
+            seen.append(os.readlink("/proc/self/fd/" + str(fd)))
+            return real_sync(fd)
+        with patch.object(orchestrator.os, "fsync", side_effect=sync): result = h.run()
+        self.assertFalse(result["unresolved"])
+        expected = [str(state.parent), str(state.parent.parent), str(state), str(state.parent),
+                    str(state / "controller.lock"), str(state), str(state / ("b" * 32 + ".jsonl")), str(state)]
+        self.assertEqual(seen[:8], expected)
+        other, candidate, _, _ = self.make(directory=state.parent.parent, cycle="c" * 32, closures=closures)
+        seen.clear()
+        with patch.object(orchestrator.os, "fsync", side_effect=sync): result = other.run()
+        self.assertFalse(result["unresolved"])
+        expected[6] = str(state / ("c" * 32 + ".jsonl"))
+        self.assertEqual(seen[:8], expected)
+
+    def test_cycle_journal_refuses_invented_identity_or_progress_in_no_launch_settlement(self):
+        h = CycleAdapterHarness()
+        h.hooks["factory"] = lambda h: setattr(h, "cancelled", True)
+        h.run()
+        patches = h.events
+        for target in ("result_acknowledged", "claim_settled"):
+            with self.subTest(target=target):
+                _, journal, _, _ = self.make(h=CycleAdapterHarness())
+                for patch in patches:
+                    if patch["event"] == target:
+                        value = copy.deepcopy(patch)
+                        if target == "result_acknowledged": value["invocation_id"] = "invented"
+                        else: value["counters"]["observed_completed_roles"] = 1
+                        before = journal._raw
+                        with self.assertRaises(ValueError): journal.append(value)
+                        self.assertEqual(journal._raw, before)
+                        break
+                    if patch["event"] == "opened": journal.acquire_and_open(patch)
+                    else: journal.append(patch)
+
+    def test_cycle_journal_missing_known_receipt_without_jobs_marker_refuses_new_effects(self):
+        h, journal, state, closures = self.make()
+        self.assertFalse(h.run()["unresolved"])
+        receipt = state / (h.inputs["cycle_id"] + ".jsonl")
+        receipt.unlink()  # Synthetic corruption; the journal supplies no deletion operation.
+        self.assertFalse(any(state.glob("*.jobs")))
+        held = copy.deepcopy(closures)
+        other, candidate, _, _ = self.make(directory=state.parent.parent, cycle="c" * 32, closures=closures)
+        result = other.run()
+        self.assertTrue(result["unresolved"])
+        self.assertEqual(result["failure"], "receipt_unknown")
+        self.assertEqual((other.claim_count, other.worker_count, other.record_count), (0, 0, 0))
+        self.assertFalse((state / ("c" * 32 + ".jsonl")).exists())
+        self.assertEqual(closures, held)
+        self.assertTrue(candidate._released)
+
+    def test_cycle_journal_unrelated_queue_witnesses_do_not_require_local_receipts(self):
+        unrelated = {("0" * 64, "a" * 32): "1" * 64}
+        h, journal, state, closures = self.make(closures=unrelated)
+        self.assertFalse(h.run()["unresolved"])
+        other, candidate, _, _ = self.make(directory=state.parent.parent, cycle="c" * 32, closures=closures)
+        self.assertFalse(other.run()["unresolved"])
+        self.assertEqual(closures[("0" * 64, "a" * 32)], "1" * 64)
+        self.assertTrue((state / ("b" * 32 + ".jsonl")).exists())
+        self.assertTrue((state / ("c" * 32 + ".jsonl")).exists())
+
+    def replay_prefix(self, h, source, target):
+        clone = CycleAdapterHarness(ids=h.ids, **{key: h.inputs["limits"][key]
+            for key in ("role_max", "max_roles", "max_claims", "max_steps")})
+        _, journal, state, _ = self.make(h=clone)
+        final_index = max(index for index, event in enumerate(source._events) if event["event"] == target)
+        for event in source._events[:final_index + 1]:
+            value = {key: copy.deepcopy(event[key]) for key in journal._PATCH}
+            if value["event"] == "opened": journal.acquire_and_open(value)
+            else: journal.append(value)
+        return journal, state / (clone.inputs["cycle_id"] + ".jsonl")
+
+    def test_cycle_journal_bad_integer_reservations_poison_before_any_write(self):
+        cases = (("role_step", {"role_max": 1, "max_roles": 1}, "claim_settled"),
+                 ("claim_step", {"role_max": 1, "max_claims": 1}, "claim_settled"),
+                 ("undersized_launch", {"role_max": 5}, "claimed"),
+                 ("claim_jump", {"role_max": 5}, "step_started"),
+                 ("aborted_role_step", {"role_max": 1, "max_roles": 1}, "claim_settled"))
+        for mode, limits, target in cases:
+            with self.subTest(mode=mode):
+                h, source, _, _ = self.make(h=CycleAdapterHarness(**limits))
+                self.assertFalse(h.run()["unresolved"])
+                journal, path = self.replay_prefix(h, source, target)
+                value = {key: copy.deepcopy(journal._events[-1][key]) for key in journal._PATCH}
+                if mode in {"role_step", "claim_step"}:
+                    value.update(event="step_started", **dict.fromkeys(journal._IDENTITY), effects=journal._empty_effects())
+                    value["counters"]["steps"] += 1
+                elif mode == "undersized_launch":
+                    value["event"] = "launch_intent"
+                    value["counters"]["roles_reserved"] += 1  # Exact required allowance is five.
+                    value["effects"]["launch"] = {"attempted": False, "ack": "pending"}
+                elif mode == "claim_jump":
+                    value.update(event="claim_intent", source_id="work/123", operation_id=h.rows["work/123"]["operation_id"])
+                    value["counters"]["claims_reserved"] += 2
+                    value["effects"]["claim"] = {"attempted": False, "ack": "pending"}
+                else:
+                    value.update(event="terminal", controller_reason="input_changed", terminal_outcome="input_changed")
+                    value["counters"]["steps"] += 1
+                before, acknowledged = path.read_bytes(), copy.deepcopy(journal._events)
+                with self.assertRaises(ValueError): journal.append(value)
+                self.assertTrue(journal._poisoned)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(journal._events, acknowledged)
+                with self.assertRaises(ValueError): journal.append(value)
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_cycle_journal_claim_admission_requires_remaining_role_capacity(self):
+        # Independently exercise this defensive admission boundary with a typed
+        # prior snapshot; a correct new step could not enter this exhausted state.
+        previous = receipt_event(counters={"steps": 1, "claims_reserved": 0, "roles_reserved": 5, "observed_completed_roles": 0})
+        previous["event"] = "step_started"
+        current = copy.deepcopy(previous)
+        current.update(event="claim_intent", operation_id="op", source_id="item-1")
+        current["counters"]["claims_reserved"] = 1
+        current["effects"]["claim"] = {"attempted": False, "ack": "pending"}
+        with self.assertRaisesRegex(ValueError, "prior integer budget capacity"):
+            orchestrator._CycleJournal._transition([previous], current)
+
+    def test_cycle_journal_later_receipt_elapsed_does_not_reconstruct_admission_timing(self):
+        h, journal, _, _ = self.make(h=CycleAdapterHarness(role_max=5))
+        values = self.patches()
+        journal.acquire_and_open(values[0])
+        step = copy.deepcopy(values[1])
+        step["elapsed_seconds"] = h.inputs["limits"]["cycle_seconds"] + 1
+        journal.append(step)  # Reservation may precede a slow guard/receipt append.
+        terminal = copy.deepcopy(step)
+        terminal.update(event="terminal", controller_reason="deadline", terminal_outcome="cancelled")
+        witness = journal.close(terminal)
+        self.assertEqual(journal._events[-1]["event"], "closed")
+        self.assertEqual(journal._events[-1]["elapsed_seconds"], step["elapsed_seconds"])
+        self.assertEqual(witness[:2], (journal._owned["queue_key"], h.inputs["cycle_id"]))
+
+    def test_cycle_journal_last_step_last_claim_and_exact_partial_launch_still_work(self):
+        cases = ({"max_steps": 1, "max_claims": 1, "role_max": 1},
+                 {"max_steps": 2, "max_claims": 2, "max_roles": 4, "role_max": 3})
+        for limits in cases:
+            with self.subTest(limits=limits):
+                h, journal, _, _ = self.make(h=CycleAdapterHarness(**limits))
+                result = h.run()
+                self.assertFalse(result["unresolved"])
+                self.assertEqual(result["failure"], "budget_stop")
+                self.assertEqual(h.allowances, [3, 1] if limits.get("max_roles") == 4 else [1])
+                self.assertEqual((h.claim_count, h.worker_count, h.record_count), (len(h.allowances),) * 3)
+                self.assertIsNotNone(result["closure_witness"])
+                self.assertEqual(journal._events[-1]["counters"], result["counters"])
+
+    def test_cycle_journal_unclosed_truncated_forged_or_changed_history_is_never_recovery(self):
+        for kind in ("unclosed", "truncated", "changed", "noncanonical", "missing"):
+            with self.subTest(kind=kind):
+                h, journal, state, closures = self.make()
+                self.assertFalse(h.run()["unresolved"])
+                receipt = state / (h.inputs["cycle_id"] + ".jsonl")
+                raw = receipt.read_bytes()
+                if kind == "unclosed": receipt.write_bytes(b"".join(raw.splitlines(keepends=True)[:-1]))
+                elif kind == "truncated": receipt.write_bytes(raw[:-1])
+                elif kind == "changed": receipt.write_bytes(raw.replace(b'"completed"', b'"no_work"'))
+                elif kind == "noncanonical": receipt.write_bytes(raw.replace(b'"kind":', b'"kind": '))
+                else:
+                    receipt.unlink()
+                    (state / ("b" * 32 + ".jobs")).mkdir()
+                other, candidate, _, _ = self.make(directory=state.parent.parent, cycle="c" * 32, closures=closures)
+                result = other.run()
+                self.assertTrue(result["unresolved"])
+                self.assertEqual((other.claim_count, other.worker_count), (0, 0))
+                self.assertFalse((state / ("c" * 32 + ".jsonl")).exists())
+
+
 if __name__ == "__main__":
     unittest.main()
