@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 
@@ -334,6 +335,137 @@ class SupervisedHandoffPersistenceTests(SupervisedHandoffPureContractTests):
         payload["work_items"].append(other)
         store_path.write_text(json.dumps(payload))
         return store_path.read_bytes()
+
+    def test_atlas_wrapper_survives_persistent_prepare_and_capture_preserves_original_bytes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            store_path, provider, worker, revision = self.make_persistent_fixture(root)
+            wrapper = {"schema": "atlas.daily_supervised_handoff.correlation.v1",
+                "binding_sha256": "a" * 64,
+                "work_packet": {"work_packet_id": "wp-fixture", "nested": [1, {"x": True}]}}
+            payload = json.loads(store_path.read_text())
+            payload["work_items"][0]["metadata"].update({"atlas_daily_task": wrapper,
+                "unrelated_secret": "excluded"})
+            store_path.write_text(json.dumps(payload))
+            source_before = copy.deepcopy(wrapper)
+            prepared = handoff.prepare_handoff(provider, worker, source_id="WI-PERSIST", expected_revision=revision)
+            persisted = json.loads(Path(prepared["artifacts"]["team_role_tasks_path"]).read_text())
+            packet = next(task for task in persisted["tasks"] if task["role_id"] == prepared["binding"]["role_id"])
+            self.assertEqual(packet["work_item_context"]["atlas_daily_task"], wrapper)
+            self.assertNotIn("unrelated_secret", packet["work_item_context"])
+            packet["work_item_context"]["atlas_daily_task"]["work_packet"]["nested"][1]["x"] = False
+            self.assertEqual(wrapper, source_before)
+            prepared = handoff.prepare_handoff(provider, worker, source_id="WI-PERSIST", expected_revision=revision)
+            raw = b'{ "candidate": {"text":"original\\u00e9"}, "n": 1 }\n'
+            binding = prepared["binding"]
+            assignment = binding["role_assignment"]
+            receipt = {"invocation_id": "task:observed", "transport": "supervised_in_app",
+                "checkout": binding["checkout"], "revision": binding["revision"],
+                "model": assignment["model"], "reasoning": assignment["reasoning"]}
+            before = store_path.read_bytes()
+            with mock.patch.object(provider.store, "save", side_effect=AssertionError("save called")), \
+                    mock.patch.object(worker, "apply_workflow_role_results", side_effect=AssertionError("apply called")):
+                captured = handoff.capture_host_return(provider, worker, expected_reservation=prepared,
+                    host_receipt=receipt, dispatched_packet_sha256=binding["packet_hash"], result_bytes=raw)
+            self.assertEqual(captured["result_bytes"], raw)
+            self.assertEqual(captured["host_observation"]["result_bytes"], raw)
+            self.assertEqual(captured["envelope"]["result_sha256"], hashlib.sha256(raw).hexdigest())
+            self.assertEqual(store_path.read_bytes(), before)
+            replay = handoff.capture_host_return(provider, worker, expected_reservation=prepared,
+                host_receipt=receipt, dispatched_packet_sha256=binding["packet_hash"], result_bytes=raw,
+                prior_capture=captured)
+            self.assertEqual(replay, captured)
+            with self.assertRaises(handoff.HandoffRefusal) as conflict:
+                handoff.capture_host_return(provider, worker, expected_reservation=prepared,
+                    host_receipt=receipt, dispatched_packet_sha256=binding["packet_hash"], result_bytes=raw + b" ",
+                    prior_capture=captured)
+            self.assertEqual(conflict.exception.code, "replay_conflict")
+            with self.assertRaises(handoff.HandoffRefusal):
+                handoff.ingest_handoff(provider, worker, envelope=captured["envelope"], result_bytes=raw)
+            self.assertEqual(store_path.read_bytes(), before)
+
+    def test_capture_replay_rejects_malformed_prior_types_and_digests(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            store_path, provider, worker, revision = self.make_persistent_fixture(root)
+            prepared = handoff.prepare_handoff(provider, worker, source_id="WI-PERSIST", expected_revision=revision)
+            binding = prepared["binding"]
+            assignment = binding["role_assignment"]
+            receipt = {"invocation_id": "task:observed", "transport": "supervised_in_app",
+                "checkout": binding["checkout"], "revision": binding["revision"],
+                "model": assignment["model"], "reasoning": assignment["reasoning"]}
+            raw = b'{ "candidate": true }\n'
+            kwargs = {"expected_reservation": prepared, "host_receipt": receipt,
+                "dispatched_packet_sha256": binding["packet_hash"], "result_bytes": raw}
+            captured = handoff.capture_host_return(provider, worker, **kwargs)
+            before = store_path.read_bytes()
+            bad_prior = []
+            for location in ("expected_reservation", "envelope"):
+                changed = copy.deepcopy(captured)
+                changed[location]["binding"]["generation"] = True
+                bad_prior.append(changed)
+            changed = copy.deepcopy(captured)
+            changed["expected_reservation"]["packet"]["role_id"] = "wrong"
+            bad_prior.append(changed)
+            changed = copy.deepcopy(captured)
+            changed["host_observation"]["result_bytes"] = bytearray(raw)
+            bad_prior.append(changed)
+            for prior in bad_prior:
+                with self.subTest(prior=prior), self.assertRaises(handoff.HandoffRefusal) as refusal:
+                    handoff.capture_host_return(provider, worker, prior_capture=prior, **kwargs)
+                self.assertEqual(refusal.exception.code, "prior_capture")
+            self.assertEqual(store_path.read_bytes(), before)
+
+    def test_capture_exact_replay_accepts_supported_deep_wrapper(self) -> None:
+        for child_depth in (28, 29, 30):
+            with self.subTest(child_depth=child_depth), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                store_path, provider, worker, revision = self.make_persistent_fixture(root)
+                nested: Any = "leaf"
+                for _ in range(child_depth):
+                    nested = [nested]
+                wrapper = {"schema": "atlas.daily_supervised_handoff.correlation.v1",
+                    "binding_sha256": "a" * 64,
+                    "work_packet": {"work_packet_id": "wp-deep", "nested": nested}}
+                payload = json.loads(store_path.read_text())
+                payload["work_items"][0]["metadata"]["atlas_daily_task"] = wrapper
+                store_path.write_text(json.dumps(payload))
+                prepared = handoff.prepare_handoff(provider, worker, source_id="WI-PERSIST", expected_revision=revision)
+                binding = prepared["binding"]
+                assignment = binding["role_assignment"]
+                receipt = {"invocation_id": "task:deep", "transport": "supervised_in_app",
+                    "checkout": binding["checkout"], "revision": binding["revision"],
+                    "model": assignment["model"], "reasoning": assignment["reasoning"]}
+                raw = b'{ "candidate": "deep" }\n'
+                args = {"expected_reservation": prepared, "host_receipt": receipt,
+                    "dispatched_packet_sha256": binding["packet_hash"], "result_bytes": raw}
+                captured = handoff.capture_host_return(provider, worker, **args)
+                replay = handoff.capture_host_return(provider, worker, prior_capture=captured, **args)
+                self.assertEqual(replay, captured)
+                self.assertIsNot(replay, captured)
+
+    def test_atlas_daily_task_malformed_present_wrapper_refuses_instead_of_falling_back(self) -> None:
+        invalid = [
+            {"schema": "foreign", "binding_sha256": "a" * 64, "work_packet": {"work_packet_id": "x"}},
+            {"schema": "atlas.daily_supervised_handoff.correlation.v1", "binding_sha256": "A" * 64,
+             "work_packet": {"work_packet_id": "x"}},
+            {"schema": "atlas.daily_supervised_handoff.correlation.v1", "binding_sha256": "a" * 64,
+             "work_packet": {}},
+            {"schema": "atlas.daily_supervised_handoff.correlation.v1", "binding_sha256": "a" * 64,
+             "work_packet": {"work_packet_id": "x"}, "extra": True},
+        ]
+        for wrapper in invalid:
+            with self.subTest(wrapper=wrapper), self.assertRaisesRegex(ValueError, "invalid atlas_daily_task wrapper"):
+                atlas_work_items.work_item_context({"id": "x", "metadata": {"atlas_daily_task": wrapper}})
+        cyc = {"schema": "atlas.daily_supervised_handoff.correlation.v1", "binding_sha256": "a" * 64,
+               "work_packet": {"work_packet_id": "x"}}
+        cyc["work_packet"]["cycle"] = cyc["work_packet"]
+        with self.assertRaisesRegex(ValueError, "invalid atlas_daily_task wrapper"):
+            atlas_work_items.work_item_context({"id": "x", "metadata": {"atlas_daily_task": cyc}})
+        huge = {"schema": "atlas.daily_supervised_handoff.correlation.v1", "binding_sha256": "a" * 64,
+            "work_packet": {"work_packet_id": "x", "large": 2 ** 1000000}}
+        with self.assertRaisesRegex(ValueError, "^invalid atlas_daily_task wrapper$"):
+            atlas_work_items.work_item_context({"id": "x", "metadata": {"atlas_daily_task": huge}})
 
     def test_global_pending_blocks_resume_and_unaccepted_import(self) -> None:
         for action in ("prepare", "import"):

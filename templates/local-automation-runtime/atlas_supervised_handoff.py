@@ -33,6 +33,11 @@ _BINDING_FIELDS = {
     "contract_hash", "checkout", "revision", "generation", "prior_run_snapshot_hash",
     "role_id", "role_assignment", "packet_hash", "artifact_generation", "binding_hash",
 }
+_CAPTURE_MAX_BYTES = 65536
+_CAPTURE_MAX_DEPTH = 32
+_CAPTURE_MAX_NODES = 20000
+_CAPTURE_METADATA_MAX_DEPTH = 48
+_CAPTURE_METADATA_MAX_NODES = 25000
 
 
 class HandoffRefusal(ValueError):
@@ -41,6 +46,212 @@ class HandoffRefusal(ValueError):
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
+
+
+def _capture_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate")
+        result[key] = value
+    return result
+
+
+def _capture_constant(_value: str) -> None:
+    raise ValueError("nonfinite")
+
+
+def _capture_float(value: str) -> float:
+    parsed = float(value)
+    if not __import__("math").isfinite(parsed):
+        raise ValueError("nonfinite")
+    return parsed
+
+
+def _check_capture_json(
+    value: Any, *, max_depth: int = _CAPTURE_MAX_DEPTH,
+    max_nodes: int = _CAPTURE_MAX_NODES,
+) -> None:
+    nodes = 0
+    def visit(node: Any, depth: int) -> None:
+        nonlocal nodes
+        nodes += 1
+        if nodes > max_nodes or depth > max_depth:
+            raise ValueError("bounds")
+        if node is None or type(node) in (str, bool, int):
+            if type(node) is str:
+                node.encode("utf-8")
+            return
+        if type(node) is float:
+            if not __import__("math").isfinite(node):
+                raise ValueError("nonfinite")
+            return
+        if type(node) is list:
+            for child in node:
+                visit(child, depth + 1)
+            return
+        if type(node) is dict:
+            for key, child in node.items():
+                if type(key) is not str:
+                    raise ValueError("key")
+                key.encode("utf-8")
+                visit(child, depth + 1)
+            return
+        raise ValueError("type")
+    visit(value, 0)
+
+
+def capture_host_return(
+    provider: Any, worker: Any, *, expected_reservation: dict[str, Any],
+    host_receipt: dict[str, Any], dispatched_packet_sha256: str,
+    result_bytes: bytes, prior_capture: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Correlate original candidate bytes with the exact live pending reservation.
+
+    The caller supplies independently held reservation and host observation. This
+    is a bounded correlation record, not host authentication or result import.
+    """
+    owner = _require_worker(provider, worker)
+    if type(expected_reservation) is not dict or not isinstance(expected_reservation.get("binding"), dict) or type(expected_reservation.get("packet")) is not dict:
+        raise HandoffRefusal("reservation", "expected reservation is malformed")
+    expected_binding = _validate_binding(expected_reservation["binding"])
+    if expected_binding["supervisor_id"] != owner or sha256_json(expected_reservation["packet"]) != expected_binding["packet_hash"]:
+        raise HandoffRefusal("reservation", "expected reservation does not match its owner or packet")
+    if dispatched_packet_sha256 != expected_binding["packet_hash"] or not isinstance(dispatched_packet_sha256, str) or not _SHA256.fullmatch(dispatched_packet_sha256):
+        raise HandoffRefusal("packet", "observed dispatched packet hash does not match reservation")
+    if type(result_bytes) is not bytes or not 1 <= len(result_bytes) <= _CAPTURE_MAX_BYTES:
+        raise HandoffRefusal("result_json", "original host result bytes are outside the accepted bounds")
+    try:
+        parsed = json.loads(result_bytes.decode("utf-8"), object_pairs_hook=_capture_pairs,
+                            parse_constant=_capture_constant, parse_float=_capture_float)
+        if type(parsed) is not dict:
+            raise ValueError("object")
+        _check_capture_json(parsed)
+    except (UnicodeError, ValueError, TypeError, RecursionError, OverflowError):
+        raise HandoffRefusal("result_json", "original host result is not bounded strict JSON") from None
+    receipt_fields = {"invocation_id", "transport", "checkout", "revision", "model", "reasoning"}
+    if type(host_receipt) is not dict or set(host_receipt) != receipt_fields or any(type(v) is not str for v in host_receipt.values()):
+        raise HandoffRefusal("host_receipt", "observed host receipt is malformed")
+    if not host_receipt["invocation_id"].strip() or host_receipt["transport"] != "supervised_in_app":
+        raise HandoffRefusal("host_receipt", "observed host receipt is malformed")
+    if (host_receipt["checkout"] != expected_binding["checkout"] or host_receipt["revision"] != expected_binding["revision"]
+            or host_receipt["model"] != expected_binding["role_assignment"].get("model")
+            or host_receipt["reasoning"] != expected_binding["role_assignment"].get("reasoning")):
+        raise HandoffRefusal("host_receipt", "observed host receipt does not match reservation")
+    # Re-read and revalidate the exact pending item while holding the maintained queue lock.
+    with provider.store.lock():
+        payload = provider.store.load()
+        item = _item(payload, expected_binding["work_item_id"])
+        pending = _state(item).get("pending")
+        if type(pending) is not dict or pending.get("binding") != expected_reservation["binding"] or pending.get("packet") != expected_reservation["packet"]:
+            raise HandoffRefusal("pending", "exact expected reservation is not currently pending")
+        _assert_global_pending(payload, source_id=expected_binding["work_item_id"], expected_pending=pending)
+        current = _validate_pending_return(provider, worker, item, pending, owner=owner,
+                                           expected_revision=expected_binding["revision"])
+        if current["binding"] != expected_reservation["binding"] or current["packet"] != expected_reservation["packet"]:
+            raise HandoffRefusal("stale_binding", "current reservation differs from expected reservation")
+    binding_copy = copy.deepcopy(current["binding"])
+    reservation = {"binding": copy.deepcopy(current["binding"]), "packet": copy.deepcopy(current["packet"]),
+                   "artifacts": copy.deepcopy(current["artifacts"])}
+    receipt_copy = copy.deepcopy(host_receipt)
+    digest = hashlib.sha256(result_bytes).hexdigest()
+    observation = {"host_receipt": receipt_copy, "packet_sha256": dispatched_packet_sha256,
+                   "result_bytes": bytes(result_bytes)}
+    envelope = {"binding": binding_copy, "host_receipt": copy.deepcopy(host_receipt), "result_sha256": digest}
+    capture = {"status": "captured", "expected_reservation": reservation,
+               "host_observation": observation, "envelope": envelope, "result_bytes": bytes(result_bytes)}
+    _validate_capture_metadata(capture)
+    if prior_capture is not None:
+        try:
+            _validate_prior_capture(prior_capture)
+        except (HandoffRefusal, KeyError, AttributeError, TypeError, ValueError, RecursionError, OverflowError):
+            raise HandoffRefusal("prior_capture", "prior capture is malformed") from None
+        if not _captures_equal(prior_capture, capture):
+            raise HandoffRefusal("replay_conflict", "prior capture conflicts with current host return")
+    return capture
+
+
+def _capture_metadata(value: Any) -> dict[str, Any]:
+    if type(value) is not dict:
+        raise ValueError("shape")
+    result = {key: part for key, part in value.items() if key not in {"result_bytes", "host_observation"}}
+    observation = value.get("host_observation")
+    if type(observation) is not dict:
+        raise ValueError("observation")
+    result["host_observation"] = {key: part for key, part in observation.items() if key != "result_bytes"}
+    return result
+
+
+def _validate_capture_metadata(value: Any) -> None:
+    _check_capture_json(_capture_metadata(value), max_depth=_CAPTURE_METADATA_MAX_DEPTH,
+                        max_nodes=_CAPTURE_METADATA_MAX_NODES)
+
+
+def _validate_prior_capture(value: Any) -> None:
+    """Validate every sealed field before replay comparison (Python bool/int equality is loose)."""
+    if type(value) is not dict or set(value) != {"status", "expected_reservation", "host_observation", "envelope", "result_bytes"}:
+        raise ValueError("shape")
+    _validate_capture_metadata(value)
+    if type(value["status"]) is not str or value["status"] != "captured":
+        raise ValueError("status")
+    reservation = value["expected_reservation"]
+    if type(reservation) is not dict or set(reservation) != {"binding", "packet", "artifacts"}:
+        raise ValueError("reservation")
+    binding = reservation["binding"]
+    _validate_binding(binding)
+    if type(reservation["packet"]) is not dict or sha256_json(reservation["packet"]) != binding["packet_hash"]:
+        raise ValueError("packet")
+    artifacts = reservation["artifacts"]
+    if type(artifacts) is not dict or set(artifacts) != {"team_role_tasks_path", "team_run_path", "team_rollup_path"}:
+        raise ValueError("artifacts")
+    if any(type(path) is not str or not path for path in artifacts.values()):
+        raise ValueError("artifacts")
+
+    observation = value["host_observation"]
+    if type(observation) is not dict or set(observation) != {"host_receipt", "packet_sha256", "result_bytes"}:
+        raise ValueError("observation")
+    receipt = observation["host_receipt"]
+    fields = {"invocation_id", "transport", "checkout", "revision", "model", "reasoning"}
+    if type(receipt) is not dict or set(receipt) != fields or any(type(part) is not str for part in receipt.values()):
+        raise ValueError("receipt")
+    if (not receipt["invocation_id"].strip() or receipt["transport"] != "supervised_in_app"
+            or receipt["checkout"] != binding["checkout"] or receipt["revision"] != binding["revision"]
+            or receipt["model"] != binding["role_assignment"].get("model")
+            or receipt["reasoning"] != binding["role_assignment"].get("reasoning")):
+        raise ValueError("receipt")
+    if type(observation["packet_sha256"]) is not str or not _SHA256.fullmatch(observation["packet_sha256"]):
+        raise ValueError("packet digest")
+    if observation["packet_sha256"] != binding["packet_hash"]:
+        raise ValueError("packet digest")
+
+    envelope = value["envelope"]
+    if type(envelope) is not dict or set(envelope) != {"binding", "host_receipt", "result_sha256"}:
+        raise ValueError("envelope")
+    _validate_binding(envelope["binding"])
+    if (canonical_json(envelope["binding"]) != canonical_json(binding)
+            or canonical_json(envelope["host_receipt"]) != canonical_json(receipt)):
+        raise ValueError("envelope mismatch")
+    raw = value["result_bytes"]
+    observed_raw = observation["result_bytes"]
+    if type(raw) is not bytes or type(observed_raw) is not bytes or raw != observed_raw:
+        raise ValueError("raw bytes")
+    if not 1 <= len(raw) <= _CAPTURE_MAX_BYTES:
+        raise ValueError("raw bounds")
+    parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_capture_pairs,
+                        parse_constant=_capture_constant, parse_float=_capture_float)
+    if type(parsed) is not dict:
+        raise ValueError("raw object")
+    _check_capture_json(parsed)
+    digest = hashlib.sha256(raw).hexdigest()
+    if type(envelope["result_sha256"]) is not str or envelope["result_sha256"] != digest:
+        raise ValueError("raw digest")
+
+
+def _captures_equal(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """Compare ordinary JSON fields canonically and custody bytes byte-for-byte."""
+    return (left["result_bytes"] == right["result_bytes"]
+            and left["host_observation"]["result_bytes"] == right["host_observation"]["result_bytes"]
+            and canonical_json(_capture_metadata(left)) == canonical_json(_capture_metadata(right)))
 
 
 def canonical_json(value: Any) -> bytes:
@@ -286,23 +497,26 @@ def _validate_binding(binding: Any) -> dict[str, Any]:
         raise HandoffRefusal("binding", "handoff binding has missing or unsupported fields")
     supplied_hash = binding.get("binding_hash")
     body = {key: value for key, value in binding.items() if key != "binding_hash"}
-    if not isinstance(supplied_hash, str) or not _SHA256.fullmatch(supplied_hash) or sha256_json(body) != supplied_hash:
+    if type(supplied_hash) is not str or not _SHA256.fullmatch(supplied_hash) or sha256_json(body) != supplied_hash:
         raise HandoffRefusal("binding", "handoff binding hash is invalid")
-    if body.get("protocol_version") != PROTOCOL_VERSION:
+    if type(body.get("protocol_version")) is not int or body.get("protocol_version") != PROTOCOL_VERSION:
         raise HandoffRefusal("binding", "unsupported handoff protocol version")
     for key in ("claim_fingerprint", "context_hash", "contract_hash", "prior_run_snapshot_hash", "packet_hash"):
-        if not isinstance(body.get(key), str) or not _SHA256.fullmatch(body[key]):
+        if type(body.get(key)) is not str or not _SHA256.fullmatch(body[key]):
             raise HandoffRefusal("binding", f"handoff binding {key} is malformed")
     for key in ("handoff_id", "work_item_id", "operation_id", "supervisor_id", "run_id", "template_id", "checkout", "role_id", "artifact_generation"):
+        if type(body.get(key)) is not str:
+            raise HandoffRefusal("binding", f"handoff binding {key} is malformed")
         _nonblank(body.get(key), f"handoff binding {key}")
-    if not isinstance(body.get("revision"), str) or not _HEX_REVISION.fullmatch(body["revision"]):
+    if type(body.get("revision")) is not str or not _HEX_REVISION.fullmatch(body["revision"]):
         raise HandoffRefusal("binding", "handoff binding revision is malformed")
     for key in ("generation", "rework_count"):
         value = body.get(key)
-        if isinstance(value, bool) or not isinstance(value, int) or value < (1 if key == "generation" else 0):
+        if type(value) is not int or value < (1 if key == "generation" else 0):
             raise HandoffRefusal("binding", f"handoff binding {key} is malformed")
     assignment = body.get("role_assignment")
-    if not isinstance(assignment, dict) or not isinstance(assignment.get("model"), str) or not isinstance(assignment.get("reasoning"), str):
+    if (type(assignment) is not dict or set(assignment) != {"model", "purpose", "reason", "reasoning"}
+            or any(type(value) is not str for value in assignment.values())):
         raise HandoffRefusal("binding", "handoff binding role assignment is malformed")
     return body
 

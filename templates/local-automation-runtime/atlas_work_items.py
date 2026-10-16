@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import copy
 import hashlib
 import os
 import pathlib
@@ -38,6 +39,60 @@ PRIORITY_RANKS = {
     "low": 3,
     "lowest": 3,
 }
+
+_ATLAS_DAILY_TASK_SCHEMA = "atlas.daily_supervised_handoff.correlation.v1"
+
+
+def _bounded_atlas_daily_task(value: Any) -> dict[str, Any]:
+    """Validate the deliberately opaque, finite-JSON correlation wrapper."""
+    seen: set[int] = set()
+    nodes = 0
+    def visit(node: Any, depth: int) -> None:
+        nonlocal nodes
+        nodes += 1
+        if nodes > 20000 or depth > 32:
+            raise ValueError("invalid atlas_daily_task wrapper")
+        if node is None or type(node) in (str, bool, int):
+            if type(node) is str:
+                node.encode("utf-8")
+            return
+        if type(node) is float:
+            if not __import__("math").isfinite(node):
+                raise ValueError("invalid atlas_daily_task wrapper")
+            return
+        if type(node) not in (dict, list):
+            raise ValueError("invalid atlas_daily_task wrapper")
+        ident = id(node)
+        if ident in seen:
+            raise ValueError("invalid atlas_daily_task wrapper")
+        seen.add(ident)
+        if type(node) is dict:
+            for key, child in node.items():
+                if type(key) is not str:
+                    raise ValueError("invalid atlas_daily_task wrapper")
+                key.encode("utf-8")
+                visit(child, depth + 1)
+        else:
+            for child in node:
+                visit(child, depth + 1)
+        seen.remove(ident)
+    try:
+        visit(value, 0)
+        encoded = json.dumps(value, ensure_ascii=False, allow_nan=False,
+                             separators=(",", ":")).encode("utf-8")
+        if len(encoded) > 262144:
+            raise ValueError("invalid atlas_daily_task wrapper")
+    except (TypeError, ValueError, UnicodeError, RecursionError, OverflowError):
+        raise ValueError("invalid atlas_daily_task wrapper") from None
+    if (type(value) is not dict or set(value) != {"schema", "binding_sha256", "work_packet"}
+            or value.get("schema") != _ATLAS_DAILY_TASK_SCHEMA
+            or type(value.get("binding_sha256")) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", value["binding_sha256"]) is None
+            or type(value.get("work_packet")) is not dict
+            or type(value["work_packet"].get("work_packet_id")) is not str
+            or not value["work_packet"]["work_packet_id"].strip()):
+        raise ValueError("invalid atlas_daily_task wrapper")
+    return copy.deepcopy(value)
 
 
 def now_rfc3339() -> str:
@@ -237,6 +292,8 @@ def work_item_context(item: dict[str, Any]) -> dict[str, Any]:
     # claims, lifecycle, results, evidence, and arbitrary integration metadata;
     # none of those belong in a role task packet.
     context: dict[str, Any] = {"title": str(item.get("title") or source_id)}
+    if "atlas_daily_task" in metadata:
+        context["atlas_daily_task"] = _bounded_atlas_daily_task(metadata["atlas_daily_task"])
     for key in ("description", "body", "goal", "objective", "task"):
         value = item.get(key)
         if isinstance(value, str) and value.strip():
