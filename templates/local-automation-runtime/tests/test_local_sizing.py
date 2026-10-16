@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import base64
+import copy
 import importlib.machinery
 import importlib.util
 import json
 import sys
 import unittest
+from unittest import mock
+import zlib
 from pathlib import Path
 
 
@@ -41,6 +45,61 @@ def make_context(
             "complexity_flags": flags if flags is not None else [],
         },
     }
+
+
+# Frozen canonical provider.project contexts, embedded so tests need no task artifacts.
+_REVIEWED_CONTEXTS_ZLIB_B64 = (
+    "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"
+    "3P5/ptC//htt6j4y"
+)
+_REVIEWED_CONTEXTS = json.loads(zlib.decompress(base64.b64decode(_REVIEWED_CONTEXTS_ZLIB_B64)))
+_REVIEWED_IDS = {
+    "A3": "DU-01-02/A3", "B3": "DU-01-02/B3",
+    "B4": "DU-01-02/B4", "B5": "DU-01-02/B5",
+}
+_REVIEWED_ROLE_RECORDS = [
+    {"role_id": "implementation", "goal_gate": False},
+    {"role_id": "test-runner", "goal_gate": False},
+    {"role_id": "code-review", "goal_gate": False},
+    {"role_id": "semantic-alignment", "goal_gate": True},
+    {"role_id": "evidence-rollup", "goal_gate": False},
+]
 
 
 class LocalSizingTests(unittest.TestCase):
@@ -404,6 +463,202 @@ class LocalSizingTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "no qualified local assignment"):
             sizing.assignment_for_task({"role_id": "code-review", "work_item_context": context})
+
+    def test_exact_reviewed_supervisor_contexts_route_all_roles_and_every_subset(self) -> None:
+        for unit, context in _REVIEWED_CONTEXTS.items():
+            with self.subTest(unit=unit):
+                self.assertEqual(context["package_id"], _REVIEWED_IDS[unit])
+                full = sizing.qualify(context)
+                self.assertEqual(full["status"], "qualified", full["reasons"])
+                self.assertEqual(full["policy_id"], "local-luna-unit-v1")
+                self.assertEqual(full["policy_version"], 1)
+                self.assertEqual(full["observed_counts"], {
+                    "roles": 5, "coding_or_validation_roles": 2,
+                    "write_scope_files": len(context["write_scope"]),
+                    "acceptance_criteria": len(context["acceptance_criteria"]),
+                    "changed_interfaces": 1, "unresolved_questions": 0,
+                    "complexity_flags": len(context["local_execution_v1"]["complexity_flags"]),
+                })
+                admission = full["reviewed_supervisor_admission"]
+                self.assertEqual(admission["routing_revision"], "supervisor-stronger-source-v1")
+                self.assertEqual(admission["routing_amendment_sha256"],
+                                 "e89402513a3eb784df37a2cef48fcc7ae62bb00ca919560134e15b3c1cad288b")
+                self.assertEqual(admission["full_packet_counts"], full["observed_counts"])
+                for purpose in ("implementation", "validation"):
+                    role_id = "implementation" if purpose == "implementation" else "test-runner"
+                    self.assertEqual(full["assignments"][role_id]["model"], "gpt-6.1-sol")
+                    self.assertEqual(full["assignments"][role_id]["reasoning"], "high")
+                self.assertEqual(full["assignments"]["semantic-alignment"]["purpose"], "goal-review")
+                self.assertEqual(full["assignments"]["semantic-alignment"]["reasoning"], "high")
+                for mask in range(1, 1 << 5):
+                    subset = [role for i, role in enumerate(_REVIEWED_ROLE_RECORDS) if mask & (1 << i)]
+                    result = sizing.qualify(context, roles=subset)
+                    self.assertEqual(result["status"], "qualified", (unit, mask, result["reasons"]))
+                    self.assertEqual(set(result["assignments"]), {r["role_id"] for r in subset})
+                    self.assertEqual(result["observed_counts"]["roles"], len(subset))
+                    self.assertEqual(
+                        result["observed_counts"]["coding_or_validation_roles"],
+                        sum(r["role_id"] in {"implementation", "test-runner"} for r in subset),
+                    )
+                    self.assertEqual(result["reviewed_supervisor_admission"]["full_packet_counts"]["roles"], 5)
+                for role in _REVIEWED_ROLE_RECORDS:
+                    task = {**role, "work_item_context": context}
+                    assignment = sizing.assignment_for_task(task)
+                    self.assertEqual(assignment, full["assignments"][role["role_id"]])
+
+    def test_reviewed_packet_known_ids_never_fall_back_when_contract_is_missing(self) -> None:
+        for unit, context in _REVIEWED_CONTEXTS.items():
+            for mutation in ("missing", None, [], "malformed"):
+                changed = copy.deepcopy(context)
+                if mutation == "missing":
+                    changed.pop("local_execution_v1")
+                else:
+                    changed["local_execution_v1"] = mutation
+                result = sizing.qualify(changed)
+                self.assertEqual(result["status"], "blocked", (unit, mutation))
+                self.assertEqual(result["assignments"], {})
+
+    def test_reviewed_packet_context_mutations_and_question_guard_fail_closed(self) -> None:
+        def mutate(context: dict, field: str) -> None:
+            if field == "package_hash":
+                context[field] = "0" * 64
+            elif field == "package_id":
+                context[field] = "DU-01-02/OTHER"
+            elif field == "goal":
+                context[field] = "changed goal"
+            elif field == "write_scope":
+                context[field] = ["src/changed.py"]
+            elif field == "acceptance_criteria":
+                context[field] = ["Changed acceptance criterion remains substantive."]
+            elif field == "contract_policy":
+                context["local_execution_v1"]["policy_id"] = "other-policy"
+            elif field == "role_purpose":
+                context["local_execution_v1"]["role_purposes"]["implementation"] = "review"
+            elif field == "interfaces":
+                context["local_execution_v1"]["changed_interfaces"] = ["changed interface"]
+            elif field == "flags":
+                context["local_execution_v1"]["complexity_flags"] = []
+            elif field == "workflow_request":
+                context["workflow_request"]["required_outputs"].append("new output")
+            elif field == "source_metadata":
+                context["spec_hash"] = "0" * 64
+            else:
+                context["arbitrary_extra"] = "arbitrary"
+
+        fields = (
+            "package_hash", "package_id", "goal", "write_scope", "acceptance_criteria",
+            "contract_policy", "role_purpose", "interfaces", "flags", "workflow_request",
+            "source_metadata", "extra",
+        )
+        for unit, context in _REVIEWED_CONTEXTS.items():
+            for field in fields:
+                changed = copy.deepcopy(context)
+                mutate(changed, field)
+                result = sizing.qualify(changed)
+                expected = "decomposition_required" if field == "package_id" else "blocked"
+                self.assertEqual(result["status"], expected, (unit, field))
+                self.assertEqual(result["assignments"], {})
+            changed = copy.deepcopy(context)
+            changed["local_execution_v1"]["unresolved_questions"] = ["Unresolved decision."]
+            result = sizing.qualify(changed)
+            self.assertNotEqual(result["status"], "qualified")
+            self.assertEqual(result["assignments"], {})
+
+    def test_reviewed_match_cannot_waive_questions_even_if_match_helper_says_true(self) -> None:
+        context = copy.deepcopy(_REVIEWED_CONTEXTS["A3"])
+        context["local_execution_v1"]["unresolved_questions"] = ["Unresolved decision."]
+        packet = sizing.REVIEWED_SUPERVISOR_PACKETS_V1[context["package_id"]]
+        with mock.patch.object(sizing, "_reviewed_supervisor_packet", return_value=(packet, True)):
+            result = sizing.qualify(context)
+        self.assertEqual(result["status"], "decomposition_required")
+        self.assertNotIn("implementation", result["assignments"])
+        self.assertNotIn("test-runner", result["assignments"])
+
+    def test_reviewed_subset_cannot_hide_full_packet_scope_limits_or_unknown_roles(self) -> None:
+        context = copy.deepcopy(_REVIEWED_CONTEXTS["A3"])
+        review_only = [{"role_id": "code-review", "goal_gate": False}]
+        too_many = copy.deepcopy(context)
+        too_many["write_scope"].append("src/extra.py")
+        self.assertEqual(sizing.qualify(too_many, roles=review_only)["status"], "blocked")
+        for roles in (
+            [{"role_id": "semantic-alignment", "goal_gate": "true"}],
+            [{"role_id": "semantic-alignment", "goal_gate": True, "id": "other"}],
+            [{"role_id": " semantic-alignment ", "goal_gate": True}],
+            [{"role_id": "unknown", "goal_gate": False}],
+            [],
+        ):
+            result = sizing.qualify(context, roles=roles)
+            self.assertEqual(result["status"], "blocked", roles)
+
+    def test_full_packet_size_limits_remain_active_even_if_match_helper_says_true(self) -> None:
+        for field, value in (
+            ("write_scope", ["a.py", "b.py", "c.py", "d.py", "e.py"]),
+            ("acceptance_criteria", [
+                "Criterion one remains substantive.", "Criterion two remains substantive.",
+                "Criterion three remains substantive.", "Criterion four remains substantive.",
+            ]),
+        ):
+            context = copy.deepcopy(_REVIEWED_CONTEXTS["A3"])
+            context[field] = value
+            packet = sizing.REVIEWED_SUPERVISOR_PACKETS_V1[context["package_id"]]
+            with mock.patch.object(sizing, "_reviewed_supervisor_packet", return_value=(packet, True)):
+                result = sizing.qualify(context, roles=[{"role_id": "code-review", "goal_gate": False}])
+            self.assertEqual(result["status"], "split_required", field)
+            self.assertEqual(result["assignments"], {})
+
+    def test_unregistered_flags_keep_default_route_and_decomposition_refusal(self) -> None:
+        context = make_context(flags=["cross_component_protocol"])
+        result = sizing.qualify(context)
+        self.assertEqual(result["status"], "decomposition_required")
+        self.assertEqual(result["assignments"], {})
+        self.assertEqual(result["policy_version"], 1)
+        safe = sizing.qualify(make_context())
+        self.assertEqual(safe["assignments"]["implementation"]["model"], "gpt-6-luna")
+        self.assertEqual(safe["assignments"]["implementation"]["reasoning"], "medium")
+
+    def test_ordinary_role_aliases_preserve_key_presence_precedence(self) -> None:
+        context = make_context()
+        baseline = sizing.qualify(context, roles=[{"role_id": "implementation"}])
+        self.assertEqual(baseline["status"], "qualified")
+
+        conflicting = sizing.qualify(
+            context, roles=[{"role_id": "implementation", "id": "other"}]
+        )
+        self.assertEqual(conflicting["status"], "qualified")
+        self.assertIn("implementation", conflicting["assignments"])
+        self.assertNotIn("other", conflicting["assignments"])
+
+        null_primary = sizing.qualify(
+            context, roles=[{"role_id": None, "id": "implementation"}]
+        )
+        self.assertEqual(null_primary["status"], "blocked")
+
+        null_alternate = sizing.qualify(
+            context, roles=[{"role_id": "implementation", "id": None}]
+        )
+        self.assertEqual(null_alternate["status"], "qualified")
+        id_only = sizing.qualify(context, roles=[{"id": "implementation"}])
+        self.assertEqual(id_only["status"], "qualified")
+        self.assertIn("implementation", id_only["assignments"])
+
+    def test_reviewed_role_aliases_are_strict_and_id_only_task_route_is_consistent(self) -> None:
+        context = _REVIEWED_CONTEXTS["A3"]
+        for role in (
+            {"role_id": "implementation", "id": None, "goal_gate": False},
+            {"role_id": None, "id": "implementation", "goal_gate": False},
+            {"role_id": "implementation", "id": "other", "goal_gate": False},
+        ):
+            with self.subTest(role=role):
+                self.assertEqual(sizing.qualify(context, roles=[role])["status"], "blocked")
+
+        alias_role = {"id": "implementation", "goal_gate": False}
+        result = sizing.qualify(context, roles=[alias_role])
+        self.assertEqual(result["status"], "qualified", result["reasons"])
+        self.assertEqual(result["assignments"]["implementation"]["model"], "gpt-6.1-sol")
+        task_assignment = sizing.assignment_for_task(
+            {**alias_role, "work_item_context": context}
+        )
+        self.assertEqual(task_assignment, result["assignments"]["implementation"])
 
 
 if __name__ == "__main__":
