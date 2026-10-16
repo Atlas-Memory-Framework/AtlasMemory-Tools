@@ -1099,8 +1099,9 @@ class LocalCommandOperationWorker:
             store.update_item(operation.source_id, lambda item: item["process_uncertainty"].update(status="resolved", resolved_at=now_rfc3339(), cancelled_before_start=True) or item)
             return OperationResult(status="blocked", returncode=125,
                 summary="Local work cancelled before process start", evidence={"job_dir": str(job_dir), "operation_path": str(operation_path), "cancelled_before_start": True, **workflow_evidence})
+        output_path = job_dir / "worker-output.txt"
+        proc = None
         try:
-            output_path = job_dir / "worker-output.txt"
             with output_path.open("wb") as output_handle:
                 proc = subprocess.Popen(
                     self.command,
@@ -1110,15 +1111,56 @@ class LocalCommandOperationWorker:
                     stdout=output_handle,
                     stderr=subprocess.STDOUT,
                 )
+                invocation.update(pid=proc.pid, pgid=proc.pid)
+                result = self._finish_started_process(
+                    proc, job_id=job_id, job_dir=job_dir, operation_path=operation_path,
+                    role_results_path=role_results_path, output_path=output_path,
+                    workflow_evidence=workflow_evidence, start=start, cancel_event=cancel_event,
+                )
+            return result
         except BaseException as exc:
-            return OperationResult(
-                status="blocked", returncode=127,
-                summary="Process launch outcome is uncertain; item remains blocked pending operator inspection.",
+            if proc is None:
+                # The launch call's acknowledgment is ambiguous. Keep the durable
+                # invocation marker and never infer a PID to signal.
+                return OperationResult(status="blocked", returncode=127,
+                    summary="Process launch outcome is uncertain; item remains blocked pending operator inspection.",
+                    evidence={"job_dir": str(job_dir), "operation_path": str(operation_path),
+                        "output_path": str(output_path), "process_invocation_id": job_id,
+                        "launch_error": repr(exc), "invocation_completed": False})
+
+            shutdown_error = ""
+            if proc.returncode is None and self._holds_unreaped_child(proc):
+                try:
+                    self._stop_process_group(proc)
+                except BaseException as cleanup_exc:
+                    shutdown_error = repr(cleanup_exc)
+            elif proc.returncode is None:
+                prior = dict(getattr(self, "_last_shutdown", {}))
+                self._last_shutdown = {**prior, "group_status": "custody_lost"}
+            try:
+                output = output_path.read_bytes()
+            except OSError:
+                output = b""
+            try:
+                returncode = proc.returncode if proc.returncode is not None else 124
+            except BaseException:
+                returncode = 124
+            return OperationResult(status="blocked", returncode=returncode,
+                summary="Local worker supervision was interrupted; process uncertainty remains unresolved.",
                 evidence={"job_dir": str(job_dir), "operation_path": str(operation_path),
-                    "output_path": str(job_dir / "worker-output.txt"), "process_invocation_id": job_id,
-                    "launch_error": repr(exc)},
-            )
-        invocation.update(pid=proc.pid, pgid=proc.pid)
+                    "output_path": str(output_path), "partial_output_bytes": len(output),
+                    "process_invocation_id": job_id, "process_pid": proc.pid, "process_pgid": proc.pid,
+                    "termination_proved": getattr(self, "_last_shutdown", {}).get("group_status") in
+                        {"absent", "no_descendants_observed"},
+                    "invocation_completed": False,
+                    "process_shutdown": getattr(self, "_last_shutdown", {}),
+                    "supervisor_error": repr(exc), "cleanup_error": shutdown_error})
+
+    def _finish_started_process(
+        self, proc: subprocess.Popen[bytes], *, job_id: str, job_dir: pathlib.Path,
+        operation_path: pathlib.Path, role_results_path: pathlib.Path, output_path: pathlib.Path,
+        workflow_evidence: dict[str, Any], start: float, cancel_event: Any,
+    ) -> OperationResult:
         deadline = start + self.timeout_seconds
         cancelled = False
         timed_out = False

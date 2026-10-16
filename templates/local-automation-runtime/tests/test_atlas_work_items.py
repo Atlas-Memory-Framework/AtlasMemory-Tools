@@ -1077,6 +1077,96 @@ class AtlasWorkItemProviderTests(unittest.TestCase):
         self.assertTrue(result.evidence["process_shutdown"]["leader_reaped"])
         self.assertFalse(result.evidence["process_shutdown"]["kill_sent"])
 
+    def test_keyboard_interrupt_immediately_after_popen_cleans_held_child(self) -> None:
+        """An interrupt after Popen returns must retain the invocation and reap its child."""
+        import os
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_path = root / "work-items.json"
+            self.write_store(store_path, [{"id": "WI-POST-Popen-INTERRUPT", "status": "running", "state": "running"}])
+            operation = self.work_items.AtlasWorkItemOperationProvider(
+                self.work_items.AtlasWorkItemStore(store_path)
+            ).operation_states()[0]
+            worker = self.work_items.LocalCommandOperationWorker(
+                [sys.executable, "-c", "import sys,time;print('launch-boundary-output',flush=True);time.sleep(30)"],
+                jobs_dir=root / "jobs", timeout_seconds=5, termination_grace_seconds=0.1,
+            )
+            real_popen = self.work_items.subprocess.Popen
+            held = []
+
+            def launch_after_output_is_flushed(*args, **kwargs):
+                proc = real_popen(*args, **kwargs)
+                held.append(proc)
+                output_path = Path(kwargs["stdout"].name)
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    if output_path.exists() and b"launch-boundary-output" in output_path.read_bytes():
+                        return proc
+                    if proc.poll() is not None:
+                        self.fail("synthetic child exited before writing its synchronization output")
+                    time.sleep(0.01)
+                self.fail("synthetic child did not flush synchronization output before launch returned")
+
+            injected = []
+            target_code = self.work_items.LocalCommandOperationWorker.run.__code__
+
+            def interrupt_after_handle_is_assigned(frame, event, arg):
+                if (event == "line" and frame.f_code is target_code
+                        and held and frame.f_locals.get("proc") is held[0]
+                        and "invocation" in frame.f_locals
+                        and "pid" not in frame.f_locals["invocation"] and not injected):
+                    injected.append(True)
+                    raise KeyboardInterrupt("synthetic immediate post-Popen interrupt")
+                return interrupt_after_handle_is_assigned
+
+            result = None
+            escaped = None
+            worker_reaped_child = False
+            started_at = time.monotonic()
+            previous_trace = sys.gettrace()
+            try:
+                with mock.patch.object(self.work_items.subprocess, "Popen", side_effect=launch_after_output_is_flushed):
+                    sys.settrace(interrupt_after_handle_is_assigned)
+                    try:
+                        result = worker.run(operation, store_path)
+                    except KeyboardInterrupt as exc:
+                        escaped = exc
+                    finally:
+                        sys.settrace(previous_trace)
+                worker_reaped_child = bool(held and held[0].returncode is not None)
+            finally:
+                sys.settrace(previous_trace)
+                # Own and clean the real process even when the regression exposes the bug.
+                for proc in held:
+                    if proc.poll() is None:
+                        try:
+                            os.killpg(proc.pid, __import__("signal").SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        self.fail("fixture could not reap its synthetic child")
+
+            self.assertTrue(injected, "the interruption seam must run after successful Popen")
+            self.assertIsNone(escaped, f"post-launch interruption escaped worker: {escaped!r}")
+            self.assertLess(time.monotonic() - started_at, 2.0, "post-launch cleanup must return within a bound")
+            self.assertIsNotNone(result, "worker must return a bounded blocked result")
+            self.assertEqual(result.status, "blocked")
+            self.assertEqual(result.evidence["process_invocation_id"],
+                             self.read_items(store_path)[0]["process_uncertainty"]["invocation_id"])
+            persisted = self.read_items(store_path)[0]
+            self.assertEqual(persisted["process_uncertainty"]["status"], "unresolved")
+            self.assertIn(b"launch-boundary-output", Path(result.evidence["output_path"]).read_bytes())
+            self.assertIn("process_shutdown", result.evidence)
+            self.assertTrue(result.evidence["process_shutdown"]["leader_reaped"])
+            self.assertTrue(worker_reaped_child, "worker must terminate and reap its held child")
+            self.assertTrue(held and held[0].returncode is not None, "direct child must be reaped")
+            with self.assertRaises(ProcessLookupError):
+                os.kill(held[0].pid, 0)
+
     def test_postlaunch_keyboard_interrupt_is_bounded_and_keeps_uncertainty(self) -> None:
         class InterruptOnPoll:
             def __init__(self):
