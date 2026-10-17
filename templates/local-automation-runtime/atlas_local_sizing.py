@@ -230,8 +230,158 @@ def _role_records(
     return records
 
 
+_RETENTION_ROLES = (
+    MappingProxyType({"role_id": "implementation", "purpose": "implementation", "goal_gate": False}),
+    MappingProxyType({"role_id": "test-runner", "purpose": "validation", "goal_gate": False}),
+)
+_RETENTION_EVIDENCE = (
+    MappingProxyType({
+        "artifact": "du04-writer-evidence/routing-prerequisite.json",
+        "sha256": "de2fa649dd0b153099a023de6983c39dacb9c1a0bbbb6808b409c811257e4a4a",
+    }),
+    MappingProxyType({
+        "artifact": "du04-writer-evidence/c3-independent-review.json",
+        "sha256": "af98660db496b6eb32d23d18bf31f7b87c299233c3c17b378a8148a224cf21f0",
+    }),
+    MappingProxyType({
+        "artifact": "du04-writer-evidence/p2-independent-review.json",
+        "sha256": "12df0a244c4ce866985810a2afb5f8ab7ea6286701ef689694deb04c4c097d56",
+    }),
+)
+
+# A separate source-model assignment for two complete, reviewed retention
+# contexts. These pins do not grant runtime, provider, or database authority.
+REVIEWED_RETENTION_PACKETS_V1 = MappingProxyType({
+    "DU-04/C3-preparation": MappingProxyType({
+        "context_sha256": "5079dd4621bbfa766dc5db0501ce602bdaa5935ebc0696ff86b74575a3e43b61",
+        "reviewed_source_commit": "0f8e6b2b7202de2b8dac41aa85d82be27d39ed2a",
+        "roles": _RETENTION_ROLES,
+        "complexity_flags": ("cross_component_protocol",),
+        "review_evidence": _RETENTION_EVIDENCE,
+    }),
+    "DU-04/P2-historical-verifier": MappingProxyType({
+        "context_sha256": "816801592012e154ca1f9209cf917abbfa94fb3da47f8cd7b9977cfdd4b1b301",
+        "reviewed_source_commit": "539a94f9b4889d3e4820be4e10ef4fd92c7ea14a",
+        "roles": _RETENTION_ROLES,
+        "complexity_flags": ("cross_component_protocol",),
+        "review_evidence": _RETENTION_EVIDENCE,
+    }),
+})
+
+
+def _retention_json_domain(value: Any, depth: int = 0) -> bool:
+    """The frozen contexts contain only JSON objects, arrays, and strings."""
+    if depth > 8:
+        return False
+    if type(value) is str:
+        return True
+    if type(value) is list:
+        return all(_retention_json_domain(item, depth + 1) for item in value)
+    if type(value) is dict:
+        return all(
+            type(key) is str and _retention_json_domain(item, depth + 1)
+            for key, item in value.items()
+        )
+    return False
+
+
+def _qualify_retention_packet(context: dict[str, Any], roles: Any) -> dict[str, Any]:
+    contract = context.get("local_execution_v1")
+    packet = REVIEWED_RETENTION_PACKETS_V1.get(context["package_id"])
+    if packet is None:
+        return _blocked(["retention packet requires separate exact-context qualification"], contract)
+    if not _retention_json_domain(context) or not isinstance(contract, dict):
+        return _blocked(["reviewed retention context must retain its frozen JSON domain"], contract)
+
+    reasons: list[str] = []
+    expected_purposes = {role["role_id"]: role["purpose"] for role in packet["roles"]}
+    if set(contract) != CONTRACT_FIELDS or contract.get("policy_id") != POLICY_ID:
+        reasons.append("reviewed retention packet must retain its complete local execution contract")
+    if contract.get("role_purposes") != expected_purposes:
+        reasons.append("reviewed retention packet must retain both fixed role purposes")
+    paths = _strings(context.get("write_scope"), "write_scope", reasons)
+    criteria = _strings(context.get("acceptance_criteria"), "acceptance_criteria", reasons)
+    interfaces = _strings(contract.get("changed_interfaces"), "changed_interfaces", reasons)
+    questions = _strings(contract.get("unresolved_questions"), "unresolved_questions", reasons)
+    flags = _strings(contract.get("complexity_flags"), "complexity_flags", reasons)
+    if paths is not None and (not paths or any(not _file_path(path) for path in paths)):
+        reasons.append("write_scope must name explicit repository-relative files")
+    if criteria is not None and (not criteria or any(len(value) < 12 for value in criteria)):
+        reasons.append("acceptance_criteria must contain substantive statements")
+    if flags is not None and any(flag not in COMPLEXITY_FLAGS for flag in flags):
+        reasons.append("complexity_flags contains an unknown flag")
+    full_counts = {
+        "roles": len(expected_purposes), "coding_or_validation_roles": len(expected_purposes),
+        "write_scope_files": len(paths) if paths is not None else None,
+        "acceptance_criteria": len(criteria) if criteria is not None else None,
+        "changed_interfaces": len(interfaces) if interfaces is not None else None,
+        "unresolved_questions": len(questions) if questions is not None else None,
+        "complexity_flags": len(flags) if flags is not None else None,
+    }
+    if reasons:
+        return {**_blocked(reasons, contract), "observed_counts": full_counts}
+    if len(paths) > 4 or len(criteria) > 3 or len(interfaces) > 1:
+        return {**_blocked(["bounded scope exceeds the local unit policy"], contract),
+                "status": "split_required", "observed_counts": full_counts}
+    if questions:
+        return {**_blocked(["resolve open questions before coding or validation"], contract),
+                "status": "decomposition_required", "observed_counts": full_counts}
+    try:
+        encoded = json.dumps(
+            context, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+        ).encode("utf-8")
+    except (TypeError, ValueError, UnicodeError, RecursionError):
+        return _blocked(["reviewed retention packet context cannot be encoded"], contract)
+    if hashlib.sha256(encoded).hexdigest() != packet["context_sha256"]:
+        return {**_blocked(["reviewed retention packet context does not match its frozen metadata"], contract),
+                "observed_counts": full_counts}
+
+    # Validate the entire packet above before projecting a selected role subset.
+    records = _role_records(roles, reasons, strict_aliases=True) if roles is not None else [
+        {"role_id": role["role_id"], "goal_gate": False,
+         "raw_role_id": role["role_id"], "goal_gate_present": True}
+        for role in packet["roles"]
+    ]
+    if not records or any(
+        record["role_id"] not in expected_purposes or record["goal_gate"]
+        or record["raw_role_id"] != record["role_id"] or not record["goal_gate_present"]
+        for record in records
+    ):
+        reasons.append("selected roles must be a nonempty exact subset of the reviewed retention coding roles")
+    counts = {**full_counts, "roles": len(records), "coding_or_validation_roles": len(records)}
+    if reasons:
+        return {**_blocked(reasons, contract), "observed_counts": counts}
+    assignments = {
+        record["role_id"]: {
+            "purpose": expected_purposes[record["role_id"]],
+            "model": "gpt-6.1-sol", "reasoning": "high",
+            "reason": "exact reviewed retention context uses its bounded stronger source route",
+        }
+        for record in records
+    }
+    return {
+        "status": "qualified", "policy_id": POLICY_ID, "policy_version": POLICY_VERSION,
+        "reasons": [], "assignments": assignments, "observed_counts": counts,
+        "reviewed_retention_assignment": {
+            "package_id": context["package_id"], "context_sha256": packet["context_sha256"],
+            "reviewed_source_commit": packet["reviewed_source_commit"],
+            "review_evidence": [dict(evidence) for evidence in packet["review_evidence"]],
+            "routing_revision": "retention-stronger-source-v1",
+            "selected_route": "gpt-6.1-sol/high for implementation and validation",
+            "complexity_flags": list(packet["complexity_flags"]),
+            "authority": "source-model-assignment-only",
+            "full_packet_counts": full_counts,
+        },
+    }
+
+
 def qualify(context: dict[str, Any], roles: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Qualify an opt-in bounded coding packet and assign its fixed model routes."""
+    if (
+        isinstance(context, dict) and isinstance(context.get("package_id"), str)
+        and context["package_id"].startswith("DU-04/")
+    ):
+        return _qualify_retention_packet(context, roles)
     reasons: list[str] = []
     contract = context.get("local_execution_v1") if isinstance(context, dict) else None
     known_packet = (

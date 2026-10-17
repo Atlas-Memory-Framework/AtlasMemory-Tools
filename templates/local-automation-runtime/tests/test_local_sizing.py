@@ -723,5 +723,374 @@ class LocalSizingTests(unittest.TestCase):
         self.assertEqual(task_assignment, result["assignments"]["implementation"])
 
 
+# Exact reviewed source contexts; no task-artifact or runtime dependencies.
+_RETENTION_CONTEXTS = {'DU-04/C3-preparation': {'acceptance_criteria': ['Forward independently supplied '
+                                                  'retained_materials unchanged through actual '
+                                                  'intake and regenerated draft; never derive them '
+                                                  'from prepared candidate or stored packet.',
+                                                  'Refuse absent or changed independently supplied '
+                                                  'observations; preserve documentary '
+                                                  'compatibility and exact original result and '
+                                                  'draft bytes.',
+                                                  'Preserve handoff-only request key and '
+                                                  'blob-UUID-independent closed descriptor with '
+                                                  'proposal-only native-false standing; no '
+                                                  'database provider or filesystem persistence.'],
+                          'local_execution_v1': {'changed_interfaces': ['prepare_native_candidate_retention'],
+                                                 'complexity_flags': ['cross_component_protocol'],
+                                                 'policy_id': 'local-luna-unit-v1',
+                                                 'role_purposes': {'implementation': 'implementation',
+                                                                   'test-runner': 'validation'},
+                                                 'unresolved_questions': []},
+                          'package_id': 'DU-04/C3-preparation',
+                          'write_scope': ['src/atlas_core/daily_candidate_native_retention.py',
+                                          'tests/test_daily_candidate_native_retention.py',
+                                          'docs/reports/2026-10-16_daily_candidate_native_retention.md']},
+ 'DU-04/P2-historical-verifier': {'acceptance_criteria': ['Read exact historical final snapshot '
+                                                          'entry node revision blob event delta '
+                                                          'and five-operation journal using '
+                                                          'injected SELECT-only fake; reconstruct '
+                                                          'exact seven-field revision reference.',
+                                                          'Refuse every wrong link byte descriptor '
+                                                          'event delta operation or extra '
+                                                          'namespace row without writing opening '
+                                                          'transactions connecting or repairing '
+                                                          'state.',
+                                                          'Preserve actual shared blob identity '
+                                                          'and complete metadata; treat separately '
+                                                          'supplied historical authority '
+                                                          'observations as mechanical composition '
+                                                          'only and leave native provenance '
+                                                          'acceptance open.'],
+                                  'local_execution_v1': {'changed_interfaces': ['_verify_final_in_transaction'],
+                                                         'complexity_flags': ['cross_component_protocol'],
+                                                         'policy_id': 'local-luna-unit-v1',
+                                                         'role_purposes': {'implementation': 'implementation',
+                                                                           'test-runner': 'validation'},
+                                                         'unresolved_questions': []},
+                                  'package_id': 'DU-04/P2-historical-verifier',
+                                  'write_scope': ['src/atlas_core/daily_candidate_native_retention.py',
+                                                  'tests/test_daily_candidate_native_retention.py',
+                                                  'docs/reports/2026-10-16_daily_candidate_native_retention.md']}}
+_RETENTION_HASHES = {'DU-04/C3-preparation': '5079dd4621bbfa766dc5db0501ce602bdaa5935ebc0696ff86b74575a3e43b61',
+ 'DU-04/P2-historical-verifier': '816801592012e154ca1f9209cf917abbfa94fb3da47f8cd7b9977cfdd4b1b301'}
+_RETENTION_COUNTS = {'acceptance_criteria': 3,
+ 'changed_interfaces': 1,
+ 'coding_or_validation_roles': 2,
+ 'complexity_flags': 1,
+ 'roles': 2,
+ 'unresolved_questions': 0,
+ 'write_scope_files': 3}
+
+
+class RetentionRoutingTests(unittest.TestCase):
+    def assert_refused(self, context, roles=None):
+        result = sizing.qualify(context, roles=roles)
+        self.assertIn(result['status'], {'blocked', 'split_required', 'decomposition_required'})
+        self.assertEqual(result['assignments'], {})
+        self.assertNotIn('reviewed_retention_assignment', result)
+        self.assertNotIn('reviewed_supervisor_admission', result)
+        for role_id in ('implementation', 'test-runner'):
+            with self.assertRaises(ValueError):
+                sizing.assignment_for_task({
+                    'role_id': role_id, 'goal_gate': False, 'work_item_context': context,
+                })
+        return result
+
+    def test_frozen_contexts_and_table_are_exact_and_deeply_immutable(self):
+        import hashlib
+        self.assertEqual(set(sizing.REVIEWED_RETENTION_PACKETS_V1), set(_RETENTION_CONTEXTS))
+        for package_id, context in _RETENTION_CONTEXTS.items():
+            with self.subTest(package=package_id):
+                encoded = json.dumps(context, sort_keys=True, separators=(',', ':'),
+                                     ensure_ascii=True, allow_nan=False).encode()
+                self.assertEqual(hashlib.sha256(encoded).hexdigest(), _RETENTION_HASHES[package_id])
+                packet = sizing.REVIEWED_RETENTION_PACKETS_V1[package_id]
+                self.assertEqual(packet['context_sha256'], _RETENTION_HASHES[package_id])
+                with self.assertRaises(TypeError):
+                    sizing.REVIEWED_RETENTION_PACKETS_V1[package_id] = {}
+                with self.assertRaises(TypeError):
+                    packet['context_sha256'] = 'changed'
+                with self.assertRaises(TypeError):
+                    packet['roles'][0]['purpose'] = 'review'
+                with self.assertRaises(TypeError):
+                    packet['review_evidence'][0]['sha256'] = 'changed'
+                self.assertIsInstance(packet['roles'], tuple)
+                self.assertIsInstance(packet['complexity_flags'], tuple)
+                self.assertIsInstance(packet['review_evidence'], tuple)
+
+    def test_full_exact_contexts_have_only_the_two_stronger_source_assignments(self):
+        for package_id, context in _RETENTION_CONTEXTS.items():
+            before = copy.deepcopy(context)
+            with self.subTest(package=package_id):
+                result = sizing.qualify(context)
+                self.assertEqual(result['status'], 'qualified', result['reasons'])
+                self.assertEqual(result['policy_id'], 'local-luna-unit-v1')
+                self.assertEqual(result['policy_version'], 1)
+                self.assertEqual(set(result['assignments']), {'implementation', 'test-runner'})
+                for role_id, purpose in [('implementation', 'implementation'), ('test-runner', 'validation')]:
+                    assignment = result['assignments'][role_id]
+                    self.assertEqual((assignment['purpose'], assignment['model'], assignment['reasoning']),
+                                     (purpose, 'gpt-6.1-sol', 'high'))
+                self.assertNotIn('reviewed_supervisor_admission', result)
+                provenance = result['reviewed_retention_assignment']
+                self.assertEqual(provenance['package_id'], package_id)
+                self.assertEqual(provenance['context_sha256'], _RETENTION_HASHES[package_id])
+                self.assertEqual(provenance['complexity_flags'], ['cross_component_protocol'])
+                self.assertEqual(provenance['authority'], 'source-model-assignment-only')
+                self.assertEqual(provenance['routing_revision'], 'retention-stronger-source-v1')
+                self.assertEqual(provenance['full_packet_counts'], _RETENTION_COUNTS)
+                self.assertEqual(result['observed_counts'], _RETENTION_COUNTS)
+                self.assertEqual(context, before)
+
+    def test_every_role_subset_and_alias_keeps_full_context_before_task_projection(self):
+        import itertools
+        for package_id, context in _RETENTION_CONTEXTS.items():
+            for size in (1, 2):
+                for subset in itertools.combinations(('implementation', 'test-runner'), size):
+                    for order in itertools.permutations(subset):
+                        for alias in ('role_id', 'id', 'both'):
+                            with self.subTest(package=package_id, order=order, alias=alias):
+                                roles = []
+                                for role_id in order:
+                                    role = {'goal_gate': False}
+                                    if alias in ('role_id', 'both'):
+                                        role['role_id'] = role_id
+                                    if alias in ('id', 'both'):
+                                        role['id'] = role_id
+                                    roles.append(role)
+                                result = sizing.qualify(context, roles)
+                                self.assertEqual(result['status'], 'qualified', result['reasons'])
+                                self.assertEqual(set(result['assignments']), set(order))
+                                self.assertEqual(result['observed_counts'], {
+                                    **_RETENTION_COUNTS, 'roles': size, 'coding_or_validation_roles': size,
+                                })
+                                self.assertEqual(result['reviewed_retention_assignment']['full_packet_counts'],
+                                                 _RETENTION_COUNTS)
+                                for role_id, role in zip(order, roles):
+                                    self.assertEqual(sizing.assignment_for_task({
+                                        **role, 'work_item_context': context, 'task_id': 'source-only-fixture',
+                                    }), result['assignments'][role_id])
+
+    def test_every_top_level_and_contract_field_is_bound(self):
+        for package_id, original in _RETENTION_CONTEXTS.items():
+            mutations = []
+            for field in original:
+                context = copy.deepcopy(original)
+                del context[field]
+                mutations.append(('missing-' + field, context))
+            for field in original['local_execution_v1']:
+                context = copy.deepcopy(original)
+                del context['local_execution_v1'][field]
+                mutations.append(('missing-contract-' + field, context))
+            context = copy.deepcopy(original)
+            context['package_id'] += '-changed'
+            mutations.append(('changed-package', context))
+            context = copy.deepcopy(original)
+            context['extra'] = 'not reviewed'
+            mutations.append(('extra-context', context))
+            context = copy.deepcopy(original)
+            context['local_execution_v1']['extra'] = 'not reviewed'
+            mutations.append(('extra-contract', context))
+            context = copy.deepcopy(original)
+            context['local_execution_v1']['policy_id'] = 'another-policy'
+            mutations.append(('changed-policy', context))
+            for role_id in ('implementation', 'test-runner'):
+                context = copy.deepcopy(original)
+                context['local_execution_v1']['role_purposes'][role_id] = 'review'
+                mutations.append(('changed-purpose-' + role_id, context))
+                context = copy.deepcopy(original)
+                del context['local_execution_v1']['role_purposes'][role_id]
+                mutations.append(('missing-purpose-' + role_id, context))
+            context = copy.deepcopy(original)
+            context['local_execution_v1']['role_purposes']['code-review'] = 'review'
+            mutations.append(('extra-purpose', context))
+            for name, context in mutations:
+                with self.subTest(package=package_id, mutation=name):
+                    # No package id is ordinary unregistered flagged work, still unqualified.
+                    self.assert_refused(context)
+                    self.assert_refused(context, [{'role_id': 'test-runner', 'goal_gate': False}])
+
+    def test_each_scope_criterion_interface_and_flag_value_is_bound(self):
+        for package_id, original in _RETENTION_CONTEXTS.items():
+            for field in ('write_scope', 'acceptance_criteria', 'changed_interfaces', 'complexity_flags'):
+                top = field in original
+                values = original[field] if top else original['local_execution_v1'][field]
+                for index in range(len(values)):
+                    for action in ('replace', 'delete', 'duplicate', 'whitespace'):
+                        context = copy.deepcopy(original)
+                        target = context[field] if top else context['local_execution_v1'][field]
+                        if action == 'replace':
+                            target[index] = 'src/different.py' if field == 'write_scope' else 'A changed unreviewed value.'
+                        elif action == 'delete':
+                            target.pop(index)
+                        elif action == 'duplicate':
+                            target.append(target[index])
+                        else:
+                            target[index] += ' '
+                        with self.subTest(package=package_id, field=field, index=index, action=action):
+                            self.assert_refused(context, [{'role_id': 'implementation', 'goal_gate': False}])
+                if len(values) > 1:
+                    context = copy.deepcopy(original)
+                    (context[field] if top else context['local_execution_v1'][field]).reverse()
+                    with self.subTest(package=package_id, field=field, action='reorder'):
+                        self.assert_refused(context)
+
+    def test_full_packet_limits_and_questions_cannot_be_hidden_by_role_subset(self):
+        mutations = [
+            ('write_scope', ['src/one.py', 'src/two.py', 'src/three.py', 'src/four.py', 'src/five.py'], 'split_required'),
+            ('acceptance_criteria', ['A substantive acceptance statement ' + str(i) for i in range(4)], 'split_required'),
+            ('changed_interfaces', ['one_interface', 'two_interfaces'], 'split_required'),
+            ('unresolved_questions', ['Who owns the unresolved historical authority?'], 'decomposition_required'),
+        ]
+        for package_id, original in _RETENTION_CONTEXTS.items():
+            for field, value, status in mutations:
+                context = copy.deepcopy(original)
+                (context if field in context else context['local_execution_v1'])[field] = value
+                for roles in (None, [{'role_id': 'test-runner', 'goal_gate': False}]):
+                    with self.subTest(package=package_id, field=field, roles=roles):
+                        self.assertEqual(self.assert_refused(context, roles)['status'], status)
+
+    def test_selected_role_shapes_aliases_and_gates_fail_closed(self):
+        bad_roles = [
+            [], {}, 'implementation', [None], ['implementation'], [{}],
+            [{'role_id': 'implementation'}],
+            [{'role_id': 'implementation', 'goal_gate': True}],
+            [{'role_id': 'implementation', 'goal_gate': 0}],
+            [{'role_id': 'implementation', 'goal_gate': None}],
+            [{'role_id': 'implementation', 'goal_gate': 'false'}],
+            [{'role_id': ' implementation', 'goal_gate': False}],
+            [{'role_id': 'implementation ', 'goal_gate': False}],
+            [{'role_id': 'code-review', 'goal_gate': False}],
+            [{'role_id': 'semantic-alignment', 'goal_gate': True}],
+            [{'role_id': 'implementation', 'id': 'test-runner', 'goal_gate': False}],
+            [{'role_id': None, 'id': 'implementation', 'goal_gate': False}],
+            [{'role_id': 'implementation', 'id': None, 'goal_gate': False}],
+            [{'role_id': [], 'goal_gate': False}],
+            [{'id': 'test-runner', 'goal_gate': False}, {'role_id': 'test-runner', 'goal_gate': False}],
+        ]
+        for package_id, context in _RETENTION_CONTEXTS.items():
+            for index, roles in enumerate(bad_roles):
+                with self.subTest(package=package_id, case=index):
+                    result = sizing.qualify(context, roles)
+                    self.assertEqual(result['status'], 'blocked')
+                    self.assertEqual(result['assignments'], {})
+                    # Duplicate roles fail as a collection; each role alone is valid.
+                    for role in roles if isinstance(roles, list) and len(roles) == 1 else []:
+                        if isinstance(role, dict):
+                            with self.assertRaises(ValueError):
+                                sizing.assignment_for_task({**role, 'work_item_context': context})
+
+    def test_unknown_and_later_retention_packets_never_fall_back_to_legacy_or_luna(self):
+        original = next(iter(_RETENTION_CONTEXTS.values()))
+        for package_id in ('DU-04/', 'DU-04/C3-changed', 'DU-04/P2U-utc-representation',
+                           'DU-04/P3-composition', 'DU-04/P4-authority', 'DU-04/P5-attempt',
+                           'DU-04/P6-public-writer'):
+            for flags in ([], ['cross_component_protocol'], ['security_or_authority'],
+                          ['cross_component_protocol', 'security_or_authority']):
+                with self.subTest(package=package_id, flags=flags):
+                    context = copy.deepcopy(original)
+                    context['package_id'] = package_id
+                    context['local_execution_v1']['complexity_flags'] = flags
+                    self.assert_refused(context)
+                    self.assert_refused({'package_id': package_id})
+
+    def test_sensitivity_flags_cannot_be_removed_added_or_reclassified(self):
+        for package_id, original in _RETENTION_CONTEXTS.items():
+            for flags in ([], ['security_or_authority'], ['migration'], ['new_dependency_or_service'],
+                          ['cross_component_protocol', 'security_or_authority'],
+                          ['cross_component_protocol', 'new_flag']):
+                context = copy.deepcopy(original)
+                context['local_execution_v1']['complexity_flags'] = flags
+                before = copy.deepcopy(context)
+                with self.subTest(package=package_id, flags=flags):
+                    self.assert_refused(context)
+                    self.assertEqual(context, before)
+        self.assertEqual(sizing.COMPLEXITY_FLAGS, {
+            'security_or_authority', 'migration', 'new_dependency_or_service', 'cross_component_protocol',
+        })
+
+    def test_non_json_and_json_equivalent_container_mutations_are_refused(self):
+        class DictSubclass(dict):
+            pass
+        class ListSubclass(list):
+            pass
+        class StringSubclass(str):
+            pass
+        for package_id, original in _RETENTION_CONTEXTS.items():
+            cases = []
+            for field in ('write_scope', 'acceptance_criteria'):
+                for wrap in (tuple, ListSubclass):
+                    context = copy.deepcopy(original)
+                    context[field] = wrap(context[field])
+                    cases.append((field + '-' + wrap.__name__, context))
+            for field in ('changed_interfaces', 'complexity_flags', 'unresolved_questions'):
+                context = copy.deepcopy(original)
+                context['local_execution_v1'][field] = tuple(context['local_execution_v1'][field])
+                cases.append(('contract-tuple-' + field, context))
+            context = DictSubclass(copy.deepcopy(original))
+            cases.append(('dict-subclass', context))
+            context = copy.deepcopy(original)
+            context['package_id'] = StringSubclass(context['package_id'])
+            cases.append(('string-subclass', context))
+            for value in (None, True, 0, 0.0, float('nan'), float('inf'), b'bytes', {'set'}, object()):
+                context = copy.deepcopy(original)
+                context['extra'] = value
+                cases.append(('invalid-extra-' + type(value).__name__, context))
+            context = copy.deepcopy(original)
+            context['extra'] = context
+            cases.append(('cycle', context))
+            context = copy.deepcopy(original)
+            context['extra'] = {1: 'non-string-key'}
+            cases.append(('numeric-key', context))
+            context = copy.deepcopy(original)
+            context['local_execution_v1'] = DictSubclass(context['local_execution_v1'])
+            cases.append(('contract-dict-subclass', context))
+            for name, context in cases:
+                with self.subTest(package=package_id, domain=name):
+                    self.assert_refused(context)
+
+    def test_object_key_order_is_not_a_context_mutation(self):
+        def reordered(value):
+            if isinstance(value, dict):
+                return {key: reordered(value[key]) for key in reversed(value)}
+            if isinstance(value, list):
+                return [reordered(item) for item in value]
+            return value
+        for package_id, original in _RETENTION_CONTEXTS.items():
+            with self.subTest(package=package_id):
+                self.assertEqual(sizing.qualify(reordered(original)), sizing.qualify(original))
+
+    def test_assignment_output_cannot_mutate_pinned_flags_or_review_evidence(self):
+        for package_id, context in _RETENTION_CONTEXTS.items():
+            with self.subTest(package=package_id):
+                original = sizing.qualify(context)
+                modified = sizing.qualify(context)
+                proof = modified['reviewed_retention_assignment']
+                proof['complexity_flags'].clear()
+                proof['review_evidence'][0]['sha256'] = 'modified'
+                proof['full_packet_counts']['roles'] = 100
+                modified['assignments']['implementation']['model'] = 'other'
+                self.assertEqual(sizing.qualify(context), original)
+
+    def test_ordinary_routes_and_flag_refusals_remain_separate(self):
+        for package_id in (None, 'ordinary-unflagged', 'unregistered-retention-context'):
+            context = make_context(purposes={'implementation': 'implementation', 'test-runner': 'validation'})
+            if package_id is not None:
+                context['package_id'] = package_id
+            result = sizing.qualify(context)
+            with self.subTest(package=package_id):
+                self.assertEqual(result['status'], 'qualified')
+                self.assertNotIn('reviewed_retention_assignment', result)
+                for assignment in result['assignments'].values():
+                    self.assertEqual((assignment['model'], assignment['reasoning']), ('gpt-6-luna', 'medium'))
+            for flag in sizing.COMPLEXITY_FLAGS:
+                flagged = copy.deepcopy(context)
+                flagged['local_execution_v1']['complexity_flags'] = [flag]
+                with self.subTest(package=package_id, flag=flag):
+                    self.assertEqual(self.assert_refused(flagged)['status'], 'decomposition_required')
+
+
+
 if __name__ == "__main__":
     unittest.main()
