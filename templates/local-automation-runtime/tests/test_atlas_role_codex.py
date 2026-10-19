@@ -181,6 +181,20 @@ class AtlasRoleCodexTests(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertEqual(report["status"], "blocked")
         self.assertNotIn("argv", report)
+    def test_planning_and_task_authors_receive_writing_instructions_before_packet(self) -> None:
+        for role in ("architecture", "product-semantics", "rollup-editor", "implementation"):
+            with self.subTest(role=role):
+                task = self.role_task()
+                task.update(role_id=role, label=role, skills=["plan"])
+                prompt = self.role_codex.build_prompt(task, "/tmp/result.json")
+                self.assertLess(prompt.index("Writing instructions"), prompt.index("Task packet:"))
+                for requirement in ("plain, direct technical English", "first draft",
+                                    "technical precision, depth and breadth", "uncertainty",
+                                    "outcome, owner, action, conditions, reason",
+                                    "acceptance", "arbitrary word limit"):
+                    self.assertIn(requirement, prompt)
+                self.assertIn('"role_id": "' + role + '"', prompt)
+                self.assertIn("every required output has a concrete, non-empty value", prompt)
 
     def test_prepare_mode_writes_failed_result_and_prompt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

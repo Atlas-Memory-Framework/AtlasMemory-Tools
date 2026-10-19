@@ -43,6 +43,18 @@ def build_prompt(task: dict[str, Any], result_path: str | pathlib.Path) -> str:
     )
     prompt = f"""You are executing one Atlas workflow role.
 
+Writing instructions apply from the first draft, throughout planning, decomposition,
+task instructions and final outputs. Use plain, direct technical English. State the
+answer first, then explain it. Make clear who does what, under which conditions, and
+why. Use the same term for the same thing. Explain necessary technical terms instead
+of replacing them with vague words. Preserve important reasoning, qualifications,
+uncertainty, technical precision, depth and breadth. Remove filler, repeated
+conclusions and unnecessary introductions. Do not confuse brevity with clarity or
+impose an arbitrary word limit. Name the outcome, owner, action, conditions, reason
+and acceptance where they matter; link detailed specifications when useful. Review
+checks these authoring requirements as a backstop. Field presence alone does not
+prove that a reader understands the content.
+
 Role: {role_id}
 Label: {task.get("label") or role_id}
 Agent reference: {task.get("agent_ref") or ""}
