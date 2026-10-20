@@ -1,5 +1,7 @@
 # Local Automation Runtime Template
 
+Use the [current local harness operating instruction](../../docs/local-harness-operating-instruction.md) for queue-first work, model-route qualification and visible exceptions. It does not enable standalone model execution.
+
 This template contains separate GitHub and Azure providers. The Azure provider
 supports read-only inspection, one bounded local task, separately authorized
 draft PR publication and revision-safe Board reconciliation. Start with the
