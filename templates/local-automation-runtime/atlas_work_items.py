@@ -19,6 +19,8 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit
 
+import atlas_delta_review
+
 
 READY_STATES = {"ready", "queued"}
 ACTIVE_STATES = {"claimed", "running"}
@@ -452,6 +454,10 @@ class OperationResult:
         return asdict(self)
 
 
+class PilotTaskRequiresSupervisedHandoff(ValueError):
+    """Raised when the ordinary worker is asked to process a pilot task."""
+
+
 class AtlasWorkItemStore:
     """Small JSON-backed store for bootstrapping Atlas-owned local work items."""
 
@@ -779,6 +785,13 @@ class AtlasWorkItemOperationProvider:
         status = result.status if result.status in {"done", "failed", "ready", "queued", "blocked"} else "failed"
 
         def apply_result(item: dict[str, Any]) -> dict[str, Any]:
+            if status == "done" and atlas_delta_review.pilot_task_enabled(item):
+                current_execution_repo, _, _ = scheduler_fields(item)
+                if operation.execution_repo != current_execution_repo:
+                    raise ValueError("work-item execution repository changed since operation projection")
+                atlas_delta_review.validate_pilot_task_completion(
+                    item, expected_checkout=current_execution_repo
+                )
             uncertainty = item.get("process_uncertainty")
             result_to_store = result.to_dict()
             completed_invocation = (
@@ -1537,6 +1550,12 @@ def run_worker_daemon_once(
 ) -> int:
     processed = 0
     for operation in provider.ready_operations(limit=limit):
+        stored_item = next((item for item in provider.store.load().get("work_items", [])
+                            if item_id(item) == operation.source_id), None)
+        if isinstance(stored_item, dict) and atlas_delta_review.pilot_task_enabled(stored_item):
+            raise PilotTaskRequiresSupervisedHandoff(
+                f"pilot-enabled work item {operation.source_id} requires supervised in-app handoff"
+            )
         claimed = provider.claim(operation)
         if claimed is None:
             continue

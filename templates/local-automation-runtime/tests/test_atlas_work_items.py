@@ -960,6 +960,84 @@ class AtlasWorkItemProviderTests(unittest.TestCase):
         self.assertNotEqual(item["result"]["returncode"], 0)
         self.assertEqual(item["result"]["status"], "failed")
 
+    def test_ordinary_daemon_refuses_pilot_task_before_claim_or_worker_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_path = root / "work-items.json"
+            self.write_store(store_path, [{"id": "WI-PILOT", "status": "ready",
+                "metadata": {"atlas_delta_review_pilot_v1": {"enabled": True}}}])
+            before = store_path.read_bytes()
+            provider = self.work_items.AtlasWorkItemOperationProvider(self.work_items.AtlasWorkItemStore(store_path))
+            worker = mock.Mock()
+            with self.assertRaisesRegex(self.work_items.PilotTaskRequiresSupervisedHandoff, "supervised in-app handoff"):
+                self.work_items.run_worker_daemon_once(provider, worker)
+            self.assertEqual(store_path.read_bytes(), before)
+            worker.run.assert_not_called()
+
+    def test_direct_record_result_cannot_mark_pilot_task_done_without_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "work-items.json"
+            self.write_store(store_path, [{"id": "WI-PILOT", "status": "running",
+                "metadata": {"atlas_delta_review_pilot_v1": {"enabled": True}}}])
+            before = store_path.read_bytes()
+            provider = self.work_items.AtlasWorkItemOperationProvider(self.work_items.AtlasWorkItemStore(store_path))
+            operation = provider.operation_states()[0]
+            result = self.work_items.OperationResult(status="done", returncode=0, summary="bypass attempt")
+            with self.assertRaisesRegex(ValueError, "pilot metadata is missing or malformed"):
+                provider.record_result(operation, result)
+            self.assertEqual(store_path.read_bytes(), before)
+
+    def test_record_result_rejects_pilot_checkout_changed_after_projection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkout_a = root / "checkout-a"
+            checkout_b = root / "checkout-b"
+            checkout_a.mkdir()
+            checkout_b.mkdir()
+            store_path = root / "work-items.json"
+            self.write_store(store_path, [{
+                "id": "WI-PILOT-MOVED",
+                "status": "running",
+                "scheduler": {"execution_repo": str(checkout_a)},
+                "metadata": {"atlas_delta_review_pilot_v1": {
+                    "enabled": True,
+                    "repository_root": str(checkout_a),
+                    "required_checks": [
+                        {"id": "code", "lane": "code", "argv": [sys.executable, "-c", "pass"], "timeout_seconds": 30},
+                        {"id": "environment", "lane": "environment", "argv": [sys.executable, "-c", "pass"], "timeout_seconds": 30},
+                        {"id": "tests", "lane": "test", "argv": [sys.executable, "-c", "pass"], "timeout_seconds": 30},
+                    ],
+                    "evidence": {},
+                }},
+            }])
+            provider = self.work_items.AtlasWorkItemOperationProvider(
+                self.work_items.AtlasWorkItemStore(store_path)
+            )
+            stale_operation = provider.operation_states()[0]
+            payload = json.loads(store_path.read_text(encoding="utf-8"))
+            payload["work_items"][0]["scheduler"]["execution_repo"] = str(checkout_b)
+            store_path.write_text(json.dumps(payload), encoding="utf-8")
+            before = store_path.read_bytes()
+
+            with self.assertRaisesRegex(ValueError, "execution repository changed since operation projection"):
+                provider.record_result(stale_operation, self.work_items.OperationResult(
+                    status="done", returncode=0, summary="stale checkout completion attempt"
+                ))
+
+            self.assertEqual(store_path.read_bytes(), before)
+
+    def test_nonpilot_record_result_can_still_complete_normally(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "work-items.json"
+            self.write_store(store_path, [{"id": "WI-ORDINARY", "status": "running"}])
+            provider = self.work_items.AtlasWorkItemOperationProvider(self.work_items.AtlasWorkItemStore(store_path))
+            operation = provider.operation_states()[0]
+            provider.record_result(operation, self.work_items.OperationResult(
+                status="done", returncode=0, summary="ordinary accepted completion"))
+            item = self.read_items(store_path)[0]
+        self.assertEqual(item["status"], "done")
+        self.assertEqual(item["result"]["status"], "done")
+
     def test_requeue_stale_claims_previews_and_applies_with_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

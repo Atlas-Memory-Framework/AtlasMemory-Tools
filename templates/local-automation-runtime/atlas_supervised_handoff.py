@@ -21,6 +21,7 @@ from typing import Any
 import atlas_local_sizing
 import atlas_work_items
 import atlas_workflows
+import atlas_delta_review
 
 
 PROTOCOL_VERSION = 1
@@ -749,6 +750,14 @@ def _validate_pending_return(provider: Any, worker: Any, item: dict[str, Any], p
             "packet": copy.deepcopy(packet), "artifacts": copy.deepcopy(pending["artifacts"])}
 
 
+def _validate_delta_review_pilot_completion(item: dict[str, Any], *, expected_checkout: str) -> None:
+    """Apply the optional trusted-metadata pilot gate before final completion."""
+    try:
+        atlas_delta_review.validate_pilot_task_completion(item, expected_checkout=expected_checkout)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise HandoffRefusal("pilot_acceptance", f"delta-review pilot acceptance failed: {exc}") from exc
+
+
 def prepare_handoff(provider: Any, worker: Any, *, source_id: str, expected_revision: str) -> dict[str, Any]:
     """Persist one owned role reservation before the supervisor dispatches it."""
     owner = _require_worker(provider, worker)
@@ -874,6 +883,8 @@ def ingest_handoff(provider: Any, worker: Any, *, envelope: dict[str, Any], resu
     evidence["team_role_tasks_path"] = paths["team_role_tasks_path"]
     updated = worker.apply_workflow_role_results(evidence, raw_path)
     run_status = updated.get("team_run_status")
+    if run_status == "complete" and updated.get("goal_acceptance", {}).get("verdict") == "pass":
+        _validate_delta_review_pilot_completion(item, expected_checkout=binding["checkout"])
     if updated.get("workflow_result_error") or run_status == "blocked":
         status = "blocked"
     elif run_status == "complete" and updated.get("goal_acceptance", {}).get("verdict") == "pass":
@@ -925,6 +936,8 @@ def ingest_handoff(provider: Any, worker: Any, *, envelope: dict[str, Any], resu
             raise HandoffRefusal("stale", "queue changed before result publication")
         _validate_pending_return(provider, worker, current, live_pending, owner=owner,
                                  expected_revision=binding["revision"])
+        if status == "done":
+            _validate_delta_review_pilot_completion(current, expected_checkout=binding["checkout"])
         if _artifact_hashes(paths) != published_hashes:
             raise HandoffRefusal("artifact", "newly staged publication artifacts changed before queue commit")
         current_result_bytes = raw_path.read_bytes()

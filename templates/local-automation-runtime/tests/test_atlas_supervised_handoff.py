@@ -8,6 +8,7 @@ import sys
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -18,6 +19,7 @@ if str(RUNTIME) not in sys.path:
     sys.path.insert(0, str(RUNTIME))
 
 import atlas_supervised_handoff as handoff
+import atlas_delta_review
 import atlas_workflows
 import atlas_work_items
 
@@ -326,6 +328,119 @@ class SupervisedHandoffPersistenceTests(SupervisedHandoffPureContractTests):
             "transport": "supervised_in_app", "checkout": binding["checkout"],
             "revision": binding["revision"], "model": assignment["model"],
             "reasoning": assignment["reasoning"]}, "result_sha256": hashlib.sha256(raw).hexdigest()}
+
+    def test_pilot_completion_cannot_skip_trusted_evidence_guard(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            store_path, provider, worker, revision = self.make_persistent_fixture(root)
+            payload = json.loads(store_path.read_text())
+            payload["work_items"][0]["metadata"]["atlas_delta_review_pilot_v1"] = {
+                "enabled": True,
+                "repository_root": str(root / "checkout"),
+                "required_checks": [{"id": "unit", "lane": "test", "argv": [sys.executable, "-c", "pass"], "timeout_seconds": 30}],
+                "evidence": {},
+            }
+            store_path.write_text(json.dumps(payload))
+            prepared = handoff.prepare_handoff(provider, worker, source_id="WI-PERSIST", expected_revision=revision)
+            raw = self._first_role_result(prepared)
+            envelope = self._envelope_for(prepared, raw)
+            before = store_path.read_bytes()
+            with mock.patch.object(worker, "apply_workflow_role_results", return_value={
+                    "team_run_status": "complete", "goal_acceptance": {"verdict": "pass"}}):
+                with self.assertRaises(handoff.HandoffRefusal) as refusal:
+                    handoff.ingest_handoff(provider, worker, envelope=envelope, result_bytes=raw)
+            self.assertEqual(refusal.exception.code, "pilot_acceptance")
+            self.assertIn("pilot evidence references are incomplete", str(refusal.exception))
+            self.assertEqual(store_path.read_bytes(), before)
+
+    def test_complete_pilot_evidence_allows_supervised_import_to_reach_done(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            store_path, provider, worker, base_revision = self.make_persistent_fixture(root)
+            checkout = root / "checkout"
+            (checkout / "src").mkdir()
+            (checkout / "src" / "pilot-fixture.txt").write_text("candidate\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(checkout), "add", "src/pilot-fixture.txt"], check=True)
+            subprocess.run(["git", "-C", str(checkout), "-c", "user.name=Fixture", "-c",
+                            "user.email=fixture@example.invalid", "commit", "-qm", "candidate"], check=True)
+            candidate_revision = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"],
+                                                check=True, capture_output=True, text=True).stdout.strip()
+            snapshot = atlas_delta_review.freeze_delta(checkout, base_revision, candidate_revision)
+            binding = {key: snapshot[key] for key in (
+                "base_revision", "candidate_revision", "changed_paths", "diff_sha256"
+            )}
+            plan = atlas_delta_review.validate_check_plan([
+                {"id": "code-check", "lane": "code", "argv": [sys.executable, "-c", "pass"]},
+                {"id": "environment-check", "lane": "environment", "argv": [sys.executable, "-c", "pass"],
+                 "capability": "fixture environment"},
+                {"id": "test-check", "lane": "test", "argv": [sys.executable, "-c", "pass"]},
+            ])
+            start = datetime.fromisoformat(snapshot["created_at"])
+            checks = {"snapshot": binding, "passed": True, "execution_source": "local_operator_pilot", "results": []}
+            for index, check in enumerate(plan):
+                began = start + timedelta(seconds=2 * index + 1)
+                ended = began + timedelta(seconds=1)
+                checks["results"].append({
+                    **check,
+                    "capability": check.get("capability"),
+                    "started_at": began.isoformat(),
+                    "ended_at": ended.isoformat(),
+                    "returncode": 0,
+                    "timed_out": False,
+                    "status": "passed",
+                    "output": "fixture passed",
+                })
+            review = {
+                "snapshot": binding,
+                "reviewer": "offline positive-pilot fixture",
+                "reviewed_at": (start + timedelta(seconds=10)).isoformat(),
+                "findings": [],
+                "disposition": "clear",
+            }
+            evidence_root = root / "pilot-evidence"
+            evidence_root.mkdir()
+            evidence = {}
+            for name, document in (("snapshot", snapshot), ("review", review), ("checks", checks)):
+                path = evidence_root / f"{name}.json"
+                raw = json.dumps(document, sort_keys=True).encode("utf-8")
+                path.write_bytes(raw)
+                evidence[name] = {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest()}
+            payload = json.loads(store_path.read_text(encoding="utf-8"))
+            payload["work_items"][0]["metadata"]["atlas_delta_review_pilot_v1"] = {
+                "enabled": True,
+                "repository_root": str(checkout),
+                "required_checks": plan,
+                "evidence": evidence,
+            }
+            store_path.write_text(json.dumps(payload), encoding="utf-8")
+
+            prepared = handoff.prepare_handoff(
+                provider, worker, source_id="WI-PERSIST", expected_revision=candidate_revision
+            )
+            for expected_role in ("implementation", "test-runner", "code-review", "semantic-alignment", "evidence-rollup"):
+                self.assertEqual(prepared["binding"]["role_id"], expected_role)
+                role = next(role for role in self.template.roles if role.id == expected_role)
+                record = {"role_id": expected_role, "status": "complete",
+                    "outputs": {key: f"valid {key}" for key in role.must_produce},
+                    "evidence": ["fixture evidence"], "notes": "verified", "contract_issues": [],
+                    "goal_review": ({"verdict": "pass", "reason": "Criteria met.",
+                        "evidence": ["Observed each criterion."]} if role.goal_gate else None)}
+                raw = json.dumps({"role_results": [record]}, sort_keys=True).encode("utf-8")
+                receipt = handoff.ingest_handoff(
+                    provider, worker, envelope=self._envelope_for(prepared, raw, f"task:{expected_role}"),
+                    result_bytes=raw,
+                )
+                self.assertEqual(receipt["status"], "accepted")
+                if expected_role != "evidence-rollup":
+                    operation = provider.ready_operations()[0]
+                    self.assertIsNotNone(provider.claim(operation))
+                    prepared = handoff.prepare_handoff(
+                        provider, worker, source_id="WI-PERSIST", expected_revision=candidate_revision
+                    )
+
+            final_item = atlas_work_items.AtlasWorkItemStore(store_path).load()["work_items"][0]
+            self.assertEqual(final_item["state"], "done")
+            self.assertEqual(receipt["item_status"], "done")
 
     def _install_other_pending(self, store_path: Path, source_id: str) -> bytes:
         payload = json.loads(store_path.read_text())
