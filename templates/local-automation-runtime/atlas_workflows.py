@@ -749,6 +749,11 @@ def load_role_results(path: str | pathlib.Path) -> list[TeamRunRoleResult]:
     if not source.exists():
         return []
     payload = json.loads(source.read_text(encoding="utf-8"))
+    return role_results_from_payload(payload)
+
+
+def role_results_from_payload(payload: Any) -> list[TeamRunRoleResult]:
+    """Parse role results from an already-read payload (including an anchored FD read)."""
     if isinstance(payload, dict) and "role_results" in payload:
         raw_results = payload["role_results"]
     else:

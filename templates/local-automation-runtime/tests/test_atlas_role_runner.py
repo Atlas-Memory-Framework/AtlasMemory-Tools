@@ -3,11 +3,14 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import json
+import os
 import shlex
 import shutil
 import sys
 import tempfile
+import types
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 
@@ -704,6 +707,76 @@ class AtlasRoleRunnerTests(unittest.TestCase):
         self.assertIn("must map directly", saved[0]["notes"])
         self.assertEqual(task_payload[0]["status"], "blocked")
 
+    def test_supervisor_execution_mode_handoff_is_explicit_and_keeps_wrapper_gates(self) -> None:
+        codex = load_script("atlas_role_codex_supervisor_handoff_test", "atlas-agent-role-codex")
+        mode_value = self.runner.SUPERVISOR_CODEX_EXECUTION_MODE
+        mode_env = self.runner.SUPERVISOR_CODEX_EXECUTION_MODE_ENV
+        task = {
+            "run_id": "run-supervisor", "template_id": "review-evidence-gate", "work_item_id": "WI-SUPERVISOR",
+            "role_id": "implementation", "phase_index": 0, "agent_ref": "agents/implementation.md",
+            "skills": [], "consumes": [], "must_produce": ["summary"], "missing_outputs": ["summary"],
+            "status": "pending", "acceptance_criteria": ["Complete the assigned bounded task."],
+            "work_item_context": {
+                "acceptance_criteria": ["Complete the assigned bounded task."],
+                "write_scope": ["src/example.py"],
+                "local_execution_v1": {
+                    "policy_id": "local-luna-unit-v1",
+                    "role_purposes": {"implementation": "implementation"},
+                    "changed_interfaces": [], "unresolved_questions": [], "complexity_flags": [],
+                },
+            },
+        }
+
+        def run_case(*, config_mode: str | None, route_qualified: bool, inherited_mode: bool) -> bool:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                tasks = root / "tasks.json"
+                results = root / "results.json"
+                config = root / "commands.json"
+                tasks.write_text(json.dumps({"tasks": [task]}), encoding="utf-8")
+                command_config = {"roles": {"implementation": ["./atlas-agent-role-codex"]}}
+                if config_mode is not None:
+                    command_config["supervisor_codex_execution_mode"] = config_mode
+                config.write_text(json.dumps(command_config), encoding="utf-8")
+                launched = {"execute": False, "assignment": None, "argv": None}
+
+                def fake_wrapper_execute(_task, _result_path, _prompt_path, _prompt, assignment, argv, *_args):
+                    launched["execute"] = True
+                    launched["assignment"] = assignment
+                    launched["argv"] = argv
+                    result = {"role_id": "implementation", "status": "complete",
+                              "outputs": {"summary": "offline fake result"}, "evidence": []}
+                    codex.publish_contracted_result_handoff(result)
+                    return 0
+
+                def fake_subprocess_run(_command, *, env, **_kwargs):
+                    with patch.dict(os.environ, env, clear=True), \
+                            patch.object(codex.common, "read_config", return_value={
+                                "ATLAS_ROLE_CODEX_STANDALONE_ROUTE_QUALIFICATION": (
+                                    "chatgpt_subscription" if route_qualified else None
+                                ),
+                                "ATLAS_ROLE_CODEX_ALLOW_EXECUTE": "true",
+                            }), \
+                            patch.object(codex, "execute_contracted_invocation", side_effect=fake_wrapper_execute):
+                        wrapper_rc = codex.main([])
+                    return types.SimpleNamespace(returncode=wrapper_rc, stdout="fake wrapper")
+
+                inherited = {mode_env: mode_value} if inherited_mode else {}
+                with patch.dict(os.environ, inherited, clear=True), \
+                        patch.object(self.runner.subprocess, "run", side_effect=fake_subprocess_run):
+                    self.runner.main([
+                        "--tasks", str(tasks), "--results", str(results), "--command-config", str(config),
+                        "--results-dir", str(root / "run"),
+                    ])
+                return launched
+
+        qualified = run_case(config_mode=mode_value, route_qualified=True, inherited_mode=False)
+        self.assertTrue(qualified["execute"])
+        self.assertEqual(qualified["assignment"]["model"], "gpt-6-luna")
+        self.assertEqual(qualified["argv"], codex.contracted_argv(qualified["assignment"]))
+        self.assertFalse(run_case(config_mode=mode_value, route_qualified=False, inherited_mode=False)["execute"])
+        self.assertFalse(run_case(config_mode=None, route_qualified=True, inherited_mode=True)["execute"])
+
     def test_contracted_mapping_rejects_canonical_wrapper_with_legacy_task_substitution(self) -> None:
         if not shutil.which("python3"):
             self.skipTest("python3 command unavailable")
@@ -761,6 +834,155 @@ class AtlasRoleRunnerTests(unittest.TestCase):
         self.assertEqual(saved[0]["status"], "blocked")
         self.assertIn("must map directly", saved[0]["notes"])
         self.assertEqual(task_payload[0]["status"], "blocked")
+
+    def test_canonical_main_aborts_pathname_finalization_after_contracted_parent_swap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tasks = root / "tasks.json"
+            results = root / "results.json"
+            config = root / "commands.json"
+            results_dir = root / "run"
+            external = root / "external"
+            external.mkdir()
+            sentinel = external / "role-runner-summary.json"
+            sentinel.write_text("keep external bytes", encoding="utf-8")
+            role = {
+                "role_id": "semantic-review",
+                "status": "pending",
+                "goal_gate": True,
+                "consumes": [],
+                "must_produce": ["alignment"],
+                "missing_outputs": ["alignment"],
+                "work_item_context": {"local_execution_v1": {
+                    "policy_id": "local-luna-unit-v1",
+                    "role_purposes": {"semantic-review": "goal-review"},
+                    "changed_interfaces": [],
+                    "unresolved_questions": [],
+                    "complexity_flags": [],
+                }},
+            }
+            tasks.write_text(json.dumps({"tasks": [role]}), encoding="utf-8")
+            config.write_text(json.dumps({"roles": {"semantic-review": ["./atlas-agent-role-codex"]}}), encoding="utf-8")
+
+            def swap_after_result(command, *, env, cwd, pass_fds, **_kwargs):
+                handoff_fd = int(env[self.runner.CONTRACTED_RESULT_HANDOFF_ENV])
+                os.write(handoff_fd, json.dumps({"role_id": "semantic-review", "status": "complete",
+                                                "outputs": {"alignment": "reviewed"}}).encode("utf-8"))
+                held = root / "held-run"
+                results_dir.rename(held)
+                results_dir.symlink_to(external, target_is_directory=True)
+                return types.SimpleNamespace(stdout="", returncode=0)
+
+            with patch.object(self.runner.subprocess, "run", side_effect=swap_after_result):
+                rc = self.runner.main([
+                    "--tasks", str(tasks), "--results", str(results), "--command-config", str(config),
+                    "--results-dir", str(results_dir),
+                ])
+
+            held = root / "held-run"
+            summary = json.loads((held / "role-runner-summary.json").read_text(encoding="utf-8"))
+            saved_tasks = json.loads(tasks.read_text(encoding="utf-8"))["tasks"]
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep external bytes")
+            self.assertFalse(results.exists())
+            self.assertEqual(saved_tasks[0]["status"], "pending")
+
+        self.assertEqual(rc, 3)
+        self.assertIn("aborted after contracted results-directory identity changed", summary["finalization"])
+
+    def test_canonical_main_refuses_mixed_contract_and_legacy_tasks_before_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tasks = root / "tasks.json"
+            results = root / "results.json"
+            config = root / "commands.json"
+            results_dir = root / "run"
+            results.write_text('[{"role_id":"preserved","status":"complete"}]', encoding="utf-8")
+            results_dir.mkdir()
+            sentinel = results_dir / "role-runner.out.txt"
+            sentinel.write_text("preserve this artifact", encoding="utf-8")
+            contracted = {
+                "role_id": "semantic-review", "status": "pending", "goal_gate": True,
+                "consumes": [], "must_produce": ["alignment"], "missing_outputs": ["alignment"],
+                "work_item_context": {"local_execution_v1": {
+                    "policy_id": "local-luna-unit-v1",
+                    "role_purposes": {"semantic-review": "goal-review"},
+                    "changed_interfaces": [], "unresolved_questions": [], "complexity_flags": [],
+                }},
+            }
+            legacy = {"role_id": "legacy-review", "status": "pending", "consumes": [],
+                     "must_produce": ["decision"], "missing_outputs": ["decision"]}
+            tasks.write_text(json.dumps({"tasks": [contracted, legacy]}), encoding="utf-8")
+            config.write_text(json.dumps({"roles": {"semantic-review": ["./atlas-agent-role-codex"]}}), encoding="utf-8")
+
+            with patch.object(self.runner.subprocess, "run") as run_mock:
+                rc = self.runner.main([
+                    "--tasks", str(tasks), "--results", str(results), "--command-config", str(config),
+                    "--results-dir", str(results_dir),
+                ])
+
+            saved_results = results.read_text(encoding="utf-8")
+            saved_sentinel = sentinel.read_text(encoding="utf-8")
+            summary = json.loads((results_dir / "role-runner-summary.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(rc, 3)
+        run_mock.assert_not_called()
+        self.assertEqual(saved_results, '[{"role_id":"preserved","status":"complete"}]')
+        self.assertEqual(saved_sentinel, "preserve this artifact")
+        self.assertEqual(summary["result_count"], 0)
+        self.assertIn("refused mixed contracted and legacy", summary["finalization"])
+
+    def test_canonical_main_refuses_job_parent_swap_when_results_subdirectory_is_moved_back(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job = root / "job"
+            job.mkdir()
+            tasks = job / "tasks.json"
+            results = job / "team-role-results.json"
+            results_dir = job / "roles"
+            config = root / "commands.json"
+            contracted = {
+                "role_id": "semantic-review", "status": "pending", "goal_gate": True,
+                "consumes": [], "must_produce": ["alignment"], "missing_outputs": ["alignment"],
+                "work_item_context": {"local_execution_v1": {
+                    "policy_id": "local-luna-unit-v1",
+                    "role_purposes": {"semantic-review": "goal-review"},
+                    "changed_interfaces": [], "unresolved_questions": [], "complexity_flags": [],
+                }},
+            }
+            tasks.write_text(json.dumps({"tasks": [contracted]}), encoding="utf-8")
+            results.write_text("[]", encoding="utf-8")
+            config.write_text(json.dumps({"roles": {"semantic-review": ["./atlas-agent-role-codex"]}}), encoding="utf-8")
+            external_sentinel = root / "external-sentinel.json"
+            external_sentinel.write_text("keep", encoding="utf-8")
+
+            def swap_job_and_move_results_back(_command, *, env, **_kwargs):
+                handoff_fd = int(env[self.runner.CONTRACTED_RESULT_HANDOFF_ENV])
+                os.write(handoff_fd, json.dumps({
+                    "role_id": "semantic-review", "status": "complete",
+                    "outputs": {"alignment": "reviewed"},
+                }).encode("utf-8"))
+                held_job = root / "job.held"
+                job.rename(held_job)
+                job.mkdir()
+                (job / "team-role-results.json").write_text("forged results", encoding="utf-8")
+                (job / "tasks.json").write_text("forged tasks", encoding="utf-8")
+                held_roles = held_job / "roles"
+                held_roles.rename(job / "roles")
+                return types.SimpleNamespace(stdout="", returncode=0)
+
+            with patch.object(self.runner.subprocess, "run", side_effect=swap_job_and_move_results_back):
+                rc = self.runner.main([
+                    "--tasks", str(tasks), "--results", str(results), "--command-config", str(config),
+                    "--results-dir", str(results_dir),
+                ])
+
+            self.assertEqual((job / "team-role-results.json").read_text(encoding="utf-8"), "forged results")
+            self.assertEqual((job / "tasks.json").read_text(encoding="utf-8"), "forged tasks")
+            self.assertEqual(external_sentinel.read_text(encoding="utf-8"), "keep")
+            held_summary = json.loads((job / "roles" / "role-runner-summary.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(rc, 3)
+        self.assertIn("publication directory identity changed", held_summary["finalization"])
 
 
 if __name__ == "__main__":

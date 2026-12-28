@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import multiprocessing
+import os
 import shutil
 import subprocess
 import sys
@@ -1101,6 +1102,375 @@ class AtlasWorkItemProviderTests(unittest.TestCase):
                 result = worker.run(operation, store_path, cancel_event=cancel)
             self.assertTrue(result.evidence["cancelled_before_start"])
             self.assertEqual(self.read_items(store_path)[0]["status"], "running")
+
+    def test_contracted_job_artifact_reader_rejects_symlink_and_oversize(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside = root / "outside.json"
+            outside.write_text('{"role_results": []}', encoding="utf-8")
+            (root / "linked.json").symlink_to(outside)
+            (root / "large.json").write_bytes(b"x" * 9)
+            os.mkfifo(root / "blocked.json")
+            directory_fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                with self.assertRaises(OSError):
+                    self.work_items._read_job_file(directory_fd, "linked.json", limit=64)
+                with self.assertRaises(OSError):
+                    self.work_items._read_job_file(directory_fd, "large.json", limit=8)
+                open_file = os.open
+                def require_nonblocking(path, flags, *args, **kwargs):
+                    if path == "blocked.json":
+                        self.assertTrue(flags & getattr(os, "O_NONBLOCK", 0))
+                    return open_file(path, flags, *args, **kwargs)
+                with mock.patch.object(self.work_items.os, "open", side_effect=require_nonblocking):
+                    with self.assertRaises(OSError):
+                        self.work_items._read_job_file(directory_fd, "blocked.json", limit=64)
+                self.assertEqual(outside.read_text(encoding="utf-8"), '{"role_results": []}')
+            finally:
+                os.close(directory_fd)
+
+    def test_contracted_workflow_consumer_reads_and_publishes_through_held_job_fd(self) -> None:
+        import atlas_workflows
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job_dir = root / "job"
+            job_dir.mkdir()
+            templates = root / "templates"
+            templates.mkdir()
+            (templates / "two-role.json").write_text(json.dumps({
+                "id": "two-role", "name": "Two Role", "workflow_kind": "test",
+                "roles": [
+                    {"id": "review", "agent_ref": "agents/review.md", "must_produce": ["findings"]},
+                    {"id": "rollup", "agent_ref": "agents/rollup.md", "consumes": ["review"],
+                     "must_produce": ["decision"]},
+                ],
+            }), encoding="utf-8")
+            template = atlas_workflows.load_team_templates(templates)[0]
+            run = atlas_workflows.TeamRun.start(run_id="run-1", template=template, work_item_id="WI-FD")
+            run_path = job_dir / "team-run.json"
+            results_path = job_dir / "team-role-results.json"
+            rollup_path = job_dir / "team-rollup.md"
+            tasks_path = job_dir / "team-role-tasks.json"
+            run_path.write_text(json.dumps(run.to_dict()), encoding="utf-8")
+            results_path.write_text(json.dumps([
+                {"role_id": "review", "status": "complete", "outputs": {"findings": "no issue"}},
+                {"role_id": "rollup", "status": "complete", "outputs": {"decision": "pass"}},
+            ]), encoding="utf-8")
+            rollup_path.write_text("initial", encoding="utf-8")
+            tasks_path.write_text("{}", encoding="utf-8")
+            worker = self.work_items.LocalCommandOperationWorker(
+                None, jobs_dir=root / "jobs", templates_dir=templates,
+            )
+            evidence = {
+                "team_template": "two-role", "team_run_path": str(run_path),
+                "team_rollup_path": str(rollup_path), "team_role_tasks_path": str(tasks_path),
+                "work_item_context": {}, "contract_hash": "contract-1",
+            }
+            parent_fd = os.open(job_dir.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            directory_fd = os.open(job_dir.name, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0), dir_fd=parent_fd)
+            parent_stat = os.fstat(parent_fd)
+            try:
+                updated = worker.apply_workflow_role_results(
+                    evidence, results_path, job_dir_fd=directory_fd, job_dir=job_dir,
+                    job_parent_fd=parent_fd, job_parent_identity=(parent_stat.st_dev, parent_stat.st_ino),
+                )
+            finally:
+                os.close(directory_fd)
+                os.close(parent_fd)
+
+            saved_run = atlas_workflows.TeamRun.from_dict(json.loads(run_path.read_text(encoding="utf-8")))
+            saved_packets = json.loads(tasks_path.read_text(encoding="utf-8"))["tasks"]
+
+        self.assertEqual(updated["team_run_status"], "complete")
+        self.assertIn("no issue", updated["team_rollup_markdown"])
+        self.assertEqual(saved_run.status, "complete")
+        self.assertEqual([packet["status"] for packet in saved_packets], ["complete", "complete"])
+
+    def test_contracted_worker_completes_valid_result_through_held_job_fd(self) -> None:
+        import atlas_workflows
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            templates = root / "templates"
+            templates.mkdir()
+            (templates / "two-role.json").write_text(json.dumps({
+                "id": "two-role", "name": "Two Role", "workflow_kind": "test",
+                "roles": [
+                    {"id": "review", "agent_ref": "agents/review.md", "must_produce": ["findings"]},
+                    {"id": "rollup", "agent_ref": "agents/rollup.md", "consumes": ["review"],
+                     "must_produce": ["decision"]},
+                ],
+            }), encoding="utf-8")
+            store_path = root / "work-items.json"
+            self.write_store(store_path, [{
+                "id": "WI-VALID-FD", "status": "running", "state": "running",
+                "scheduler": {"team_template": "two-role"},
+                "metadata": {"local_execution_v1": {
+                    "policy_id": "local-luna-unit-v1",
+                    "role_purposes": {"implementation": "implementation"},
+                    "changed_interfaces": [], "unresolved_questions": [], "complexity_flags": [],
+                }},
+            }])
+            provider = self.work_items.AtlasWorkItemOperationProvider(
+                self.work_items.AtlasWorkItemStore(store_path), claimed_by="test-worker",
+            )
+            operation = provider.operation_states()[0]
+            runner = ROOT / "atlas-agent-role-runner"
+            worker = self.work_items.LocalCommandOperationWorker(
+                [str(runner), "--command-config", str(root / "commands.json"), "--max-roles", "1"],
+                jobs_dir=root / "jobs", templates_dir=templates,
+            )
+
+            def workflow_artifacts(_operation, job_dir, _job_id, _store_path):
+                template = atlas_workflows.load_team_templates(templates)[0]
+                team_run = atlas_workflows.TeamRun.start(
+                    run_id="run-valid-fd", template=template, work_item_id="WI-VALID-FD",
+                )
+                run_path = job_dir / "team-run.json"
+                rollup_path = job_dir / "team-rollup.md"
+                tasks_path = job_dir / "team-role-tasks.json"
+                run_path.write_text(json.dumps(team_run.to_dict()), encoding="utf-8")
+                rollup_path.write_text("initial", encoding="utf-8")
+                tasks_path.write_text("{}", encoding="utf-8")
+                return {
+                    "team_template": "two-role", "team_run_path": str(run_path),
+                    "team_rollup_path": str(rollup_path), "team_role_tasks_path": str(tasks_path),
+                    "team_run_status": "running", "goal_review_required": False,
+                    "work_item_context": operation.work_item_context, "contract_hash": "contract-valid",
+                }
+
+            def valid_launch(_command, *, env, **_kwargs):
+                Path(env["ATLAS_TEAM_ROLE_RESULTS_FILE"]).write_text(json.dumps([
+                    {"role_id": "review", "status": "complete", "outputs": {"findings": "no issue"}},
+                    {"role_id": "rollup", "status": "complete", "outputs": {"decision": "pass"}},
+                ]), encoding="utf-8")
+                return types.SimpleNamespace(pid=987654322, returncode=0)
+
+            with mock.patch.object(worker, "write_workflow_artifacts", side_effect=workflow_artifacts), \
+                    mock.patch.object(self.work_items.subprocess, "Popen", side_effect=valid_launch), \
+                    mock.patch.object(self.work_items.os, "waitid", return_value=object()), \
+                    mock.patch.object(worker, "_stop_process_group", return_value=True):
+                result = worker.run(operation, store_path)
+                provider.record_result(operation, result)
+            item = self.read_items(store_path)[0]
+
+        self.assertEqual(result.status, "done")
+        self.assertTrue(result.evidence["invocation_completed"])
+        self.assertEqual(result.evidence["team_run_status"], "complete")
+        self.assertEqual(item["process_uncertainty"]["status"], "resolved")
+        self.assertEqual(item["status"], "done")
+
+    def test_contracted_worker_refuses_forged_aggregate_after_job_directory_swap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_path = root / "work-items.json"
+            self.write_store(store_path, [{
+                "id": "WI-SWAP", "status": "running", "state": "running",
+                "scheduler": {"team_template": "two-role"},
+                "metadata": {"local_execution_v1": {
+                    "policy_id": "local-luna-unit-v1",
+                    "role_purposes": {"implementation": "implementation"},
+                    "changed_interfaces": [], "unresolved_questions": [], "complexity_flags": [],
+                }},
+            }])
+            store = self.work_items.AtlasWorkItemStore(store_path)
+            provider = self.work_items.AtlasWorkItemOperationProvider(store, claimed_by="test-worker")
+            operation = provider.operation_states()[0]
+            runner = ROOT / "atlas-agent-role-runner"
+            worker = self.work_items.LocalCommandOperationWorker(
+                [str(runner), "--command-config", str(root / "commands.json"), "--max-roles", "1"],
+                jobs_dir=root / "jobs",
+            )
+            external = root / "external-team-run.json"
+            external.write_text('{"sentinel":"unchanged"}', encoding="utf-8")
+
+            def workflow_artifacts(_operation, job_dir, _job_id, _store_path):
+                return {
+                    "team_template": "two-role", "team_run_path": str(job_dir / "team-run.json"),
+                    "team_rollup_path": str(job_dir / "team-rollup.md"),
+                    "team_role_tasks_path": str(job_dir / "team-role-tasks.json"),
+                    "team_run_status": "running", "work_item_context": {}, "contract_hash": "c1",
+                }
+
+            def swapped_launch(_command, *, cwd, env, **_kwargs):
+                job_path = Path(cwd)
+                job_path.rename(job_path.with_name(job_path.name + ".held"))
+                job_path.mkdir()
+                (job_path / "team-role-results.json").write_text(json.dumps([
+                    {"role_id": "review", "status": "complete", "outputs": {"findings": "forged"}},
+                ]), encoding="utf-8")
+                (job_path / "team-run.json").symlink_to(external)
+                return types.SimpleNamespace(pid=987654321, returncode=0)
+
+            with mock.patch.object(worker, "write_workflow_artifacts", side_effect=workflow_artifacts), \
+                    mock.patch.object(self.work_items.subprocess, "Popen", side_effect=swapped_launch), \
+                    mock.patch.object(self.work_items.os, "waitid", return_value=object()), \
+                    mock.patch.object(worker, "_stop_process_group", return_value=True), \
+                    mock.patch.object(worker, "apply_workflow_role_results") as apply_mock:
+                result = worker.run(operation, store_path)
+                provider.record_result(operation, result)
+            item = self.read_items(store_path)[0]
+            external_bytes = external.read_bytes()
+
+        self.assertEqual(result.status, "blocked")
+        self.assertTrue(result.evidence["job_directory_identity_changed"])
+        self.assertFalse(result.evidence["invocation_completed"])
+        self.assertEqual(external_bytes, b'{"sentinel":"unchanged"}')
+        apply_mock.assert_not_called()
+        self.assertEqual(item["process_uncertainty"]["status"], "unresolved")
+        self.assertEqual(item["status"], "blocked")
+
+    def test_contracted_worker_keeps_durable_hold_when_group_cleanup_is_uncertain(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_path = root / "work-items.json"
+            self.write_store(store_path, [{
+                "id": "WI-UNCERTAIN-FD", "status": "running", "state": "running",
+                "metadata": {"local_execution_v1": {
+                    "policy_id": "local-luna-unit-v1",
+                    "role_purposes": {"implementation": "implementation"},
+                    "changed_interfaces": [], "unresolved_questions": [], "complexity_flags": [],
+                }},
+            }])
+            provider = self.work_items.AtlasWorkItemOperationProvider(
+                self.work_items.AtlasWorkItemStore(store_path), claimed_by="test-worker",
+            )
+            operation = provider.operation_states()[0]
+            runner = ROOT / "atlas-agent-role-runner"
+            worker = self.work_items.LocalCommandOperationWorker(
+                [str(runner), "--command-config", str(root / "commands.json"), "--max-roles", "1"],
+                jobs_dir=root / "jobs",
+            )
+            fake_proc = types.SimpleNamespace(pid=987654323, returncode=0)
+            with mock.patch.object(worker, "write_workflow_artifacts", return_value={}), \
+                    mock.patch.object(self.work_items.subprocess, "Popen", return_value=fake_proc), \
+                    mock.patch.object(self.work_items.os, "waitid", return_value=object()), \
+                    mock.patch.object(worker, "_stop_process_group", return_value=False):
+                result = worker.run(operation, store_path)
+                provider.record_result(operation, result)
+            item = self.read_items(store_path)[0]
+
+        self.assertEqual(result.status, "blocked")
+        self.assertFalse(result.evidence["termination_proved"])
+        self.assertFalse(result.evidence["invocation_completed"])
+        self.assertEqual(item["process_uncertainty"]["status"], "unresolved")
+        self.assertEqual(item["status"], "blocked")
+
+    def test_contracted_uncertain_record_suppresses_rollup_path_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_path = root / "work-items.json"
+            self.write_store(store_path, [{
+                "id": "WI-ROLLUP-UNCERTAIN", "status": "running", "state": "running",
+                "metadata": {"local_execution_v1": {
+                    "policy_id": "local-luna-unit-v1",
+                    "role_purposes": {"implementation": "implementation"},
+                    "changed_interfaces": [], "unresolved_questions": [], "complexity_flags": [],
+                }},
+            }])
+            store = self.work_items.AtlasWorkItemStore(store_path)
+            provider = self.work_items.AtlasWorkItemOperationProvider(store, claimed_by="test-worker")
+            operation = provider.operation_states()[0]
+            external = root / "external-rollup.md"
+            external.write_text("private sentinel", encoding="utf-8")
+            job_dir = root / "job"
+            job_dir.mkdir()
+            (job_dir / "team-rollup.md").symlink_to(external)
+            store.update_item(operation.source_id, lambda item: item.update({
+                "process_uncertainty": {"status": "unresolved", "invocation_id": "invocation-uncertain"},
+            }) or item)
+            result = self.work_items.OperationResult(
+                status="blocked", returncode=124, summary="timeout; custody uncertain",
+                evidence={
+                    "process_invocation_id": "invocation-uncertain", "invocation_completed": False,
+                    "termination_proved": False, "job_dir": str(job_dir),
+                    "team_run": {"run_id": "run-uncertain", "status": "running"},
+                    "team_rollup_path": str(job_dir / "team-rollup.md"),
+                },
+            )
+            provider.record_result(operation, result)
+            item = self.read_items(store_path)[0]
+            sentinel = external.read_text(encoding="utf-8")
+
+        self.assertEqual(item["process_uncertainty"]["status"], "unresolved")
+        self.assertNotIn("team_rollup_markdown", item["workflow_runs"][0])
+        self.assertEqual(sentinel, "private sentinel")
+
+    def test_contracted_invalid_aggregate_record_does_not_read_rollup_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_path = root / "work-items.json"
+            self.write_store(store_path, [{
+                "id": "WI-ROLLUP-INVALID", "status": "running", "state": "running",
+                "metadata": {"local_execution_v1": {
+                    "policy_id": "local-luna-unit-v1",
+                    "role_purposes": {"implementation": "implementation"},
+                    "changed_interfaces": [], "unresolved_questions": [], "complexity_flags": [],
+                }},
+            }])
+            provider = self.work_items.AtlasWorkItemOperationProvider(
+                self.work_items.AtlasWorkItemStore(store_path), claimed_by="test-worker",
+            )
+            operation = provider.operation_states()[0]
+            external = root / "external-rollup.md"
+            external.write_text("must not be imported", encoding="utf-8")
+            job_dir = root / "job"
+            job_dir.mkdir()
+            (job_dir / "team-rollup.md").symlink_to(external)
+            result = self.work_items.OperationResult(
+                status="blocked", returncode=1, summary="invalid aggregate",
+                evidence={
+                    "workflow_result_error": "invalid contracted aggregate",
+                    "team_run": {"run_id": "run-invalid", "status": "blocked"},
+                    "team_rollup_path": str(job_dir / "team-rollup.md"),
+                },
+            )
+            provider.record_result(operation, result)
+            item = self.read_items(store_path)[0]
+            sentinel = external.read_text(encoding="utf-8")
+
+        self.assertNotIn("team_rollup_markdown", item["workflow_runs"][0])
+        self.assertEqual(sentinel, "must not be imported")
+
+    def test_contracted_worker_bounds_held_output_before_decode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store_path = root / "work-items.json"
+            self.write_store(store_path, [{
+                "id": "WI-OUTPUT-BOUND", "status": "running", "state": "running",
+                "metadata": {"local_execution_v1": {
+                    "policy_id": "local-luna-unit-v1",
+                    "role_purposes": {"implementation": "implementation"},
+                    "changed_interfaces": [], "unresolved_questions": [], "complexity_flags": [],
+                }},
+            }])
+            provider = self.work_items.AtlasWorkItemOperationProvider(
+                self.work_items.AtlasWorkItemStore(store_path), claimed_by="test-worker",
+            )
+            operation = provider.operation_states()[0]
+            worker = self.work_items.LocalCommandOperationWorker(
+                [str(ROOT / "atlas-agent-role-runner"), "--command-config", str(root / "commands.json"), "--max-roles", "1"],
+                jobs_dir=root / "jobs",
+            )
+            fake_proc = types.SimpleNamespace(pid=987654324, returncode=0)
+            def noisy_launch(_command, *, stdout, **_kwargs):
+                stdout.write(b"x" * 9)
+                stdout.flush()
+                return fake_proc
+            with mock.patch.object(self.work_items, "_CONTRACTED_WORKER_OUTPUT_LIMIT_BYTES", 8), \
+                    mock.patch.object(worker, "write_workflow_artifacts", return_value={}), \
+                    mock.patch.object(self.work_items.subprocess, "Popen", side_effect=noisy_launch), \
+                    mock.patch.object(self.work_items.os, "waitid", return_value=object()), \
+                    mock.patch.object(worker, "_stop_process_group", return_value=True):
+                result = worker.run(operation, store_path)
+                provider.record_result(operation, result)
+            item = self.read_items(store_path)[0]
+
+        self.assertEqual(result.status, "failed")
+        self.assertTrue(result.evidence["output_limit_exceeded"])
+        self.assertTrue(result.evidence["invocation_completed"])
+        self.assertEqual(item["process_uncertainty"]["status"], "resolved")
 
     def test_timeout_kills_nested_process_group_and_keeps_partial_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

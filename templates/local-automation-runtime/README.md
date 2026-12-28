@@ -480,9 +480,28 @@ executables cannot bypass the binding. The outer runner accepts only the generat
 arguments; contracted role maps contain only the canonical wrapper executable, with no packet-substitution arguments.
 The wrapper records `<result>.invocation.json` with the exact intended model,
 reasoning, and argv before execution. Ambient profile/model/extra-argument or provider overrides are rejected. Contracted
-`--execute` currently fails closed with `standalone provider/billing/startup not qualified`; it never invokes the standalone
-binary. No fallback or qualification bypass is provided. Preparation verifies binding only, and cannot count as accepted
-implementation. Existing uncontracted packets retain their prior behavior.
+`--execute` remains blocked by default with `standalone provider/billing/startup not qualified`. The contracted route can
+launch only when the supervisor-owned runtime `config.env` contains
+`ATLAS_ROLE_CODEX_STANDALONE_ROUTE_QUALIFICATION="chatgpt_subscription"` and the existing execute gate is enabled. The
+qualification value must be set only after the execution owner independently verifies account identity, subscription
+billing, assigned-model availability, and the applicable spending allowance; task JSON and `--allow-execute` alone cannot
+qualify the route. The canonical runner can request execution mode only when its operator-owned command config contains
+`"supervisor_codex_execution_mode": "contracted-chatgpt-subscription-v1"`; the field is absent by default, is never read
+from task JSON, and does not replace route qualification or the existing execute gate. Contracted launches use bounded
+wall time and combined output. The Codex child inherits the canonical
+role runner's process group so the outer work-item supervisor retains group cleanup custody; the wrapper reports only
+direct-child and pipe state, and rebuilds its diagnostic report from parent-held metadata after the child exits. It reads
+the child result only as a no-follow regular file, limited to 64 KiB, and atomically replaces the result, invocation
+report, and log paths using a directory descriptor held across execution. The wrapper sends its validated result to the
+canonical role runner through a bounded private file-descriptor handoff; the nested Codex process does not inherit that
+descriptor. The runner consumes that handoff rather than reopening a child-writable result pathname, and anchors its
+contracted result and output publication to its own held results-directory descriptor. It checks that the configured
+directory path still identifies that directory immediately
+after publication; a changed path fails closed. This prevents a same-group descendant from redirecting the consumer's
+result read or parent writes through a swapped directory path.
+Group uncertainty keeps the work item blocked. This does not prove cleanup of descendants that deliberately detach into
+another session. This source change does not verify billing or enable an active role map. Preparation
+verifies binding only, and cannot count as accepted implementation. Existing uncontracted packets retain their prior behavior.
 
 Try the local bootstrap path without GitHub or Codex execution:
 

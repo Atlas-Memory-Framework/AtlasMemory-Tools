@@ -5,12 +5,15 @@ from __future__ import annotations
 
 import json
 import copy
+import errno
 import hashlib
 import os
 import pathlib
 import re
+import secrets
 import signal
 import socket
+import stat
 import subprocess
 import time
 import uuid
@@ -45,6 +48,108 @@ PRIORITY_RANKS = {
 }
 
 _ATLAS_DAILY_TASK_SCHEMA = "atlas.daily_supervised_handoff.correlation.v1"
+_CONTRACTED_WORKFLOW_FILE_LIMIT_BYTES = 4 * 1024 * 1024
+_CONTRACTED_WORKER_OUTPUT_LIMIT_BYTES = 64 * 1024 * 1024
+
+
+def _job_child_name(job_dir: pathlib.Path, path: str | pathlib.Path) -> str:
+    root = pathlib.Path(os.path.abspath(job_dir))
+    target = pathlib.Path(os.path.abspath(path))
+    if target.parent != root or target.name in {"", ".", ".."}:
+        raise ValueError("contracted workflow artifacts must be direct children of the held job directory")
+    return target.name
+
+
+def _read_job_file(job_dir_fd: int, name: str, *, limit: int, missing_ok: bool = False) -> bytes | None:
+    if pathlib.Path(name).name != name or name in {"", ".", ".."}:
+        raise ValueError("job artifact name must be one path component")
+    # O_NONBLOCK prevents a child-created FIFO from wedging the supervisor before
+    # fstat can reject it. It has no effect on regular-file reads.
+    nonblock = getattr(os, "O_NONBLOCK", None)
+    if nonblock is None:
+        raise OSError(errno.ENOTSUP, "nonblocking job artifact opens are unavailable", name)
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | nonblock
+    nofollow = getattr(os, "O_NOFOLLOW", None)
+    if nofollow is None:
+        raise OSError(errno.ENOTSUP, "no-follow job artifact reads are unavailable", name)
+    try:
+        fd = os.open(name, flags | nofollow, dir_fd=job_dir_fd)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "job artifact is not a regular file", name)
+        raw = bytearray()
+        while len(raw) <= limit:
+            chunk = os.read(fd, min(65536, limit + 1 - len(raw)))
+            if not chunk:
+                break
+            raw.extend(chunk)
+        if len(raw) > limit:
+            raise OSError(errno.EFBIG, "job artifact exceeds the byte limit", name)
+        return bytes(raw)
+    finally:
+        os.close(fd)
+
+
+def _read_job_json(job_dir_fd: int, name: str, *, limit: int = _CONTRACTED_WORKFLOW_FILE_LIMIT_BYTES,
+                   missing_ok: bool = False) -> Any:
+    raw = _read_job_file(job_dir_fd, name, limit=limit, missing_ok=missing_ok)
+    if raw is None:
+        return None
+    return json.loads(raw.decode("utf-8"))
+
+
+def _atomic_write_job_file(job_dir_fd: int, name: str, content: bytes) -> None:
+    if pathlib.Path(name).name != name or name in {"", ".", ".."}:
+        raise ValueError("job artifact name must be one path component")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+    temporary = ""
+    fd = -1
+    for _attempt in range(8):
+        temporary = f".{name}.{secrets.token_hex(12)}.tmp"
+        try:
+            fd = os.open(temporary, flags, 0o600, dir_fd=job_dir_fd)
+            break
+        except FileExistsError:
+            continue
+    if fd < 0:
+        raise FileExistsError("could not reserve a unique job artifact temporary file")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, name, src_dir_fd=job_dir_fd, dst_dir_fd=job_dir_fd)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(temporary, dir_fd=job_dir_fd)
+        except FileNotFoundError:
+            pass
+
+
+def _job_directory_identity(job_dir: pathlib.Path, job_dir_fd: int, job_parent_fd: int,
+                            job_parent_identity: tuple[int, int]) -> tuple[int, int] | None:
+    try:
+        held = os.fstat(job_dir_fd)
+        parent = os.fstat(job_parent_fd)
+        parent_path = os.stat(job_dir.parent, follow_symlinks=False)
+        current = os.stat(job_dir.name, dir_fd=job_parent_fd, follow_symlinks=False)
+        if (stat.S_ISDIR(parent_path.st_mode)
+                and (parent.st_dev, parent.st_ino) == job_parent_identity
+                and (parent_path.st_dev, parent_path.st_ino) == job_parent_identity
+                and stat.S_ISDIR(current.st_mode)
+                and (held.st_dev, held.st_ino) == (current.st_dev, current.st_ino)):
+            return held.st_dev, held.st_ino
+    except OSError:
+        pass
+    return None
 
 
 def _bounded_atlas_daily_task(value: Any) -> dict[str, Any]:
@@ -393,7 +498,7 @@ def accepted_dependency(item: dict[str, Any]) -> bool:
             and result.get("status") == "done" and result.get("returncode") == 0)
 
 
-def workflow_run_record(result: "OperationResult") -> dict[str, Any] | None:
+def workflow_run_record(result: "OperationResult", *, allow_path_fallback: bool = True) -> dict[str, Any] | None:
     evidence = result.evidence if isinstance(result.evidence, dict) else {}
     team_run = evidence.get("team_run")
     if not isinstance(team_run, dict):
@@ -414,7 +519,9 @@ def workflow_run_record(result: "OperationResult") -> dict[str, Any] | None:
         },
     }
     rollup_path = evidence.get("team_rollup_path")
-    if rollup_path:
+    if isinstance(evidence.get("team_rollup_markdown"), str):
+        record["team_rollup_markdown"] = evidence["team_rollup_markdown"][:20000]
+    elif rollup_path and allow_path_fallback:
         try:
             record["team_rollup_markdown"] = pathlib.Path(str(rollup_path)).read_text(encoding="utf-8")[:20000]
         except OSError:
@@ -824,7 +931,9 @@ class AtlasWorkItemOperationProvider:
             item["result"] = result_to_store
             if completed_invocation:
                 item["process_uncertainty"] = {**uncertainty, "status": "resolved", "resolved_at": now_rfc3339()}
-            workflow_record = workflow_run_record(result)
+            workflow_record = workflow_run_record(
+                result, allow_path_fallback="local_execution_v1" not in operation.work_item_context,
+            )
             if workflow_record:
                 workflow_record["operation_id"] = operation.operation_id
                 runs = item.setdefault("workflow_runs", [])
@@ -1115,9 +1224,63 @@ class LocalCommandOperationWorker:
             return OperationResult(status="blocked", returncode=125,
                 summary="Local work cancelled before process start", evidence={"job_dir": str(job_dir), "operation_path": str(operation_path), "cancelled_before_start": True, **workflow_evidence})
         output_path = job_dir / "worker-output.txt"
+        contracted_local = "local_execution_v1" in operation.work_item_context
+        job_dir_fd: int | None = None
+        job_parent_fd: int | None = None
+        job_dir_identity: tuple[int, int] | None = None
+        job_parent_identity: tuple[int, int] | None = None
+        if contracted_local:
+            nofollow = getattr(os, "O_NOFOLLOW", None)
+            if nofollow is None:
+                return OperationResult(status="blocked", returncode=2,
+                    summary="Contracted workflow cannot pin job-directory identity on this platform",
+                    evidence={"job_dir": str(job_dir), "invocation_completed": False})
+            try:
+                directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow | getattr(os, "O_CLOEXEC", 0)
+                job_parent_fd = os.open(job_dir.parent, directory_flags)
+                parent_info = os.fstat(job_parent_fd)
+                if not stat.S_ISDIR(parent_info.st_mode):
+                    raise OSError(errno.ENOTDIR, "job parent is not a directory")
+                job_parent_identity = (parent_info.st_dev, parent_info.st_ino)
+                job_dir_fd = os.open(job_dir.name, directory_flags, dir_fd=job_parent_fd)
+                job_info = os.fstat(job_dir_fd)
+            except OSError as exc:
+                if job_dir_fd is not None:
+                    os.close(job_dir_fd)
+                    job_dir_fd = None
+                if job_parent_fd is not None:
+                    os.close(job_parent_fd)
+                    job_parent_fd = None
+                return OperationResult(status="blocked", returncode=2,
+                    summary="Contracted workflow could not hold its job-directory identity",
+                    evidence={"job_dir": str(job_dir), "invocation_completed": False,
+                              "job_directory_error": str(exc)})
+            if not stat.S_ISDIR(job_info.st_mode):
+                os.close(job_dir_fd)
+                job_dir_fd = None
+                os.close(job_parent_fd)
+                job_parent_fd = None
+                return OperationResult(status="blocked", returncode=2,
+                    summary="Contracted workflow job path is not a directory",
+                    evidence={"job_dir": str(job_dir), "invocation_completed": False})
+            job_dir_identity = (job_info.st_dev, job_info.st_ino)
+            if _job_directory_identity(job_dir, job_dir_fd, job_parent_fd, job_parent_identity) != job_dir_identity:
+                os.close(job_dir_fd)
+                os.close(job_parent_fd)
+                return OperationResult(status="blocked", returncode=2,
+                    summary="Contracted job-directory parent identity changed before launch",
+                    evidence={"job_dir": str(job_dir), "invocation_completed": False,
+                              "job_directory_identity_changed": True})
         proc = None
         try:
-            with output_path.open("wb") as output_handle:
+            if job_dir_fd is not None:
+                output_fd = os.open("worker-output.txt", os.O_RDWR | os.O_CREAT | os.O_TRUNC |
+                                    getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                                    0o600, dir_fd=job_dir_fd)
+                output_handle_context = os.fdopen(output_fd, "w+b")
+            else:
+                output_handle_context = output_path.open("w+b")
+            with output_handle_context as output_handle:
                 proc = subprocess.Popen(
                     self.command,
                     cwd=str(job_dir),
@@ -1131,6 +1294,8 @@ class LocalCommandOperationWorker:
                     proc, job_id=job_id, job_dir=job_dir, operation_path=operation_path,
                     role_results_path=role_results_path, output_path=output_path,
                     workflow_evidence=workflow_evidence, start=start, cancel_event=cancel_event,
+                    job_dir_fd=job_dir_fd, job_dir_identity=job_dir_identity, output_handle=output_handle,
+                    job_parent_fd=job_parent_fd, job_parent_identity=job_parent_identity,
                 )
             return result
         except BaseException as exc:
@@ -1153,7 +1318,10 @@ class LocalCommandOperationWorker:
                 prior = dict(getattr(self, "_last_shutdown", {}))
                 self._last_shutdown = {**prior, "group_status": "custody_lost"}
             try:
-                output = output_path.read_bytes()
+                if job_dir_fd is not None:
+                    output = _read_job_file(job_dir_fd, "worker-output.txt", limit=_CONTRACTED_WORKER_OUTPUT_LIMIT_BYTES) or b""
+                else:
+                    output = output_path.read_bytes()
             except OSError:
                 output = b""
             try:
@@ -1170,16 +1338,25 @@ class LocalCommandOperationWorker:
                     "invocation_completed": False,
                     "process_shutdown": getattr(self, "_last_shutdown", {}),
                     "supervisor_error": repr(exc), "cleanup_error": shutdown_error})
+        finally:
+            if job_dir_fd is not None:
+                os.close(job_dir_fd)
+            if job_parent_fd is not None:
+                os.close(job_parent_fd)
 
     def _finish_started_process(
         self, proc: subprocess.Popen[bytes], *, job_id: str, job_dir: pathlib.Path,
         operation_path: pathlib.Path, role_results_path: pathlib.Path, output_path: pathlib.Path,
         workflow_evidence: dict[str, Any], start: float, cancel_event: Any,
+        job_dir_fd: int | None = None, job_dir_identity: tuple[int, int] | None = None,
+        job_parent_fd: int | None = None, job_parent_identity: tuple[int, int] | None = None,
+        output_handle: Any = None,
     ) -> OperationResult:
         deadline = start + self.timeout_seconds
         cancelled = False
         timed_out = False
         output = b""
+        output_overflow = False
         child_exited = False
         termination_proved = False
         poll_error: BaseException | None = None
@@ -1234,10 +1411,21 @@ class LocalCommandOperationWorker:
                 self._last_shutdown = {"term_sent": False, "kill_sent": emergency_kill_sent,
                     "leader_reaped": proc.returncode is not None,
                     "group_status": "absent" if termination_proved else "unknown"}
-        output = output_path.read_bytes()
+        if output_handle is not None:
+            output_handle.flush()
+            output_handle.seek(0)
+            if job_dir_fd is not None:
+                bounded = output_handle.read(_CONTRACTED_WORKER_OUTPUT_LIMIT_BYTES + 1)
+                output_overflow = len(bounded) > _CONTRACTED_WORKER_OUTPUT_LIMIT_BYTES
+                output = bounded[:_CONTRACTED_WORKER_OUTPUT_LIMIT_BYTES]
+            else:
+                output = output_handle.read()
+        else:
+            output = output_path.read_bytes()
         duration_ms = int((time.monotonic() - start) * 1000)
         decoded_output = output.decode("utf-8", errors="replace")
-        workflow_evidence = self.apply_workflow_role_results(workflow_evidence, role_results_path)
+        if job_dir_fd is None:
+            workflow_evidence = self.apply_workflow_role_results(workflow_evidence, role_results_path)
         if custody_lost:
             return OperationResult(status="blocked", returncode=124,
                 summary="Worker child custody was lost; no further process-group signal is allowed.",
@@ -1256,9 +1444,24 @@ class LocalCommandOperationWorker:
                     "process_pid": proc.pid, "process_pgid": proc.pid,
                     "cancelled": cancelled, "timed_out": timed_out, "supervisor_error": repr(poll_error) if poll_error else "",
                     "invocation_completed": False, "process_shutdown": getattr(self, "_last_shutdown", {}), **workflow_evidence})
+        if job_dir_fd is not None:
+            if (job_dir_identity is None or job_parent_fd is None or job_parent_identity is None
+                    or _job_directory_identity(job_dir, job_dir_fd, job_parent_fd, job_parent_identity) != job_dir_identity):
+                return OperationResult(status="blocked", returncode=proc.returncode if proc.returncode is not None else 124,
+                    summary="Contracted job-directory identity changed; aggregate results were refused.",
+                    evidence={"job_dir": str(job_dir), "operation_path": str(operation_path),
+                        "output_path": str(output_path), "duration_ms": duration_ms,
+                        "process_invocation_id": job_id, "process_pid": proc.pid, "process_pgid": proc.pid,
+                        "termination_proved": True, "invocation_completed": False,
+                        "job_directory_identity_changed": True,
+                        "process_shutdown": getattr(self, "_last_shutdown", {})})
+            workflow_evidence = self.apply_workflow_role_results(
+                workflow_evidence, role_results_path, job_dir_fd=job_dir_fd, job_dir=job_dir,
+                job_parent_fd=job_parent_fd, job_parent_identity=job_parent_identity,
+            )
         status = "done" if proc.returncode == 0 else "failed"
         acceptance_missing = workflow_evidence.get("team_run_status") != "complete"
-        if acceptance_missing:
+        if acceptance_missing or output_overflow:
             status = "failed"
         if workflow_evidence.get("team_run_status") == "blocked" or workflow_evidence.get("workflow_result_error"):
             status = "blocked"
@@ -1279,10 +1482,14 @@ class LocalCommandOperationWorker:
         if workflow_evidence.get("goal_review_required") and status == "done":
             if (workflow_evidence.get("goal_acceptance") or {}).get("verdict") != "pass":
                 status = "blocked"
+        if output_overflow:
+            status = "failed"
         return OperationResult(
             status=status,
             returncode=proc.returncode,
             summary=(
+                f"Contracted worker output exceeded the {_CONTRACTED_WORKER_OUTPUT_LIMIT_BYTES}-byte limit"
+                if output_overflow else
                 "Worker exited without complete acceptance evidence"
                 if acceptance_missing else
                 (decoded_output.strip().splitlines()[-1] if decoded_output.strip() else "worker exited")
@@ -1297,6 +1504,7 @@ class LocalCommandOperationWorker:
                 "process_pgid": proc.pid,
                 "termination_proved": True,
                 "invocation_completed": True,
+                "output_limit_exceeded": output_overflow,
                 "process_shutdown": getattr(self, "_last_shutdown", {}),
                 **workflow_evidence,
             },
@@ -1493,7 +1701,16 @@ class LocalCommandOperationWorker:
         self,
         workflow_evidence: dict[str, Any],
         role_results_path: pathlib.Path,
+        *, job_dir_fd: int | None = None, job_dir: pathlib.Path | None = None,
+        job_parent_fd: int | None = None, job_parent_identity: tuple[int, int] | None = None,
     ) -> dict[str, Any]:
+        if job_dir_fd is not None:
+            if job_dir is None:
+                raise ValueError("held job directory path is required for contracted workflow results")
+            return self._apply_workflow_role_results_anchored(
+                workflow_evidence, role_results_path, job_dir_fd, job_dir,
+                job_parent_fd, job_parent_identity,
+            )
         if not workflow_evidence.get("team_run_path") or not role_results_path.exists():
             return workflow_evidence
         try:
@@ -1540,6 +1757,81 @@ class LocalCommandOperationWorker:
             updated["workflow_result_error"] = str(exc)
             updated["team_role_results_path"] = str(role_results_path)
             return updated
+
+    def _apply_workflow_role_results_anchored(
+        self,
+        workflow_evidence: dict[str, Any],
+        role_results_path: pathlib.Path,
+        job_dir_fd: int,
+        job_dir: pathlib.Path,
+        job_parent_fd: int | None,
+        job_parent_identity: tuple[int, int] | None,
+    ) -> dict[str, Any]:
+        if not workflow_evidence.get("team_run_path"):
+            return workflow_evidence
+        try:
+            if (job_parent_fd is None or job_parent_identity is None
+                    or _job_directory_identity(job_dir, job_dir_fd, job_parent_fd, job_parent_identity) is None):
+                raise ValueError("contracted job-directory or parent identity changed before aggregate publication")
+            role_results_name = _job_child_name(job_dir, role_results_path)
+            results_payload = _read_job_json(job_dir_fd, role_results_name, missing_ok=True)
+            if results_payload is None:
+                return workflow_evidence
+            import atlas_workflows
+
+            templates = atlas_workflows.load_team_templates(self.templates_dir) if self.templates_dir else []
+            registry = self.load_agent_registry()
+            template = next(
+                (item for item in templates if item.id == workflow_evidence.get("team_template")),
+                None,
+            )
+            if template is None:
+                raise ValueError(f"team template {workflow_evidence.get('team_template')} is no longer available")
+            run_name = _job_child_name(job_dir, workflow_evidence["team_run_path"])
+            rollup_name = _job_child_name(job_dir, workflow_evidence["team_rollup_path"])
+            task_packets_name = (
+                _job_child_name(job_dir, workflow_evidence["team_role_tasks_path"])
+                if workflow_evidence.get("team_role_tasks_path") else None
+            )
+            team_run = atlas_workflows.TeamRun.from_dict(_read_job_json(job_dir_fd, run_name))
+            results = atlas_workflows.role_results_from_payload(results_payload)
+            atlas_workflows.apply_role_results(template=template, run=team_run, results=results)
+            _atomic_write_job_file(
+                job_dir_fd, run_name,
+                (json.dumps(team_run.to_dict(), indent=2, sort_keys=True) + "\n").encode("utf-8"),
+            )
+            rollup_markdown = team_run.rollup_markdown(template)
+            _atomic_write_job_file(job_dir_fd, rollup_name, rollup_markdown.encode("utf-8"))
+            if task_packets_name:
+                packets = atlas_workflows.role_task_packets(
+                    template, team_run, registry=registry, agent_root=self.agent_root,
+                    work_item_context=workflow_evidence.get("work_item_context") or {},
+                )
+                _atomic_write_job_file(
+                    job_dir_fd, task_packets_name,
+                    (json.dumps({"tasks": packets}, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                )
+            if _job_directory_identity(job_dir, job_dir_fd, job_parent_fd, job_parent_identity) is None:
+                raise ValueError("contracted job-directory or parent identity changed during aggregate publication")
+            updated = dict(workflow_evidence)
+            updated["team_role_results_path"] = str(role_results_path)
+            updated["team_run_status"] = team_run.status
+            updated["missing_outputs"] = team_run.missing_outputs(template)
+            updated["attempted_roles"] = [role.id for role in template.roles if role.id in team_run.role_results]
+            updated["completed_roles"] = [
+                role.id for role in template.roles
+                if atlas_workflows.role_result_satisfies_outputs(role, team_run.role_results.get(role.id))
+            ]
+            updated["team_run"] = atlas_workflows.team_run_summary(template, team_run)
+            updated["team_rollup_markdown"] = rollup_markdown
+            updated["goal_acceptance"] = self.goal_acceptance(
+                template, team_run, workflow_evidence.get("work_item_context") or {},
+                str(workflow_evidence.get("contract_hash") or ""),
+            )
+            return updated
+        except Exception as exc:
+            return {**workflow_evidence, "workflow_result_error": str(exc),
+                    "team_role_results_path": str(role_results_path)}
 
 
 def run_worker_daemon_once(
